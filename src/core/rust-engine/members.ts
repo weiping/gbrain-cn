@@ -7,6 +7,16 @@
  */
 import type { Capability } from '../engine-capabilities.ts';
 import type { BrainEngine } from '../engine.ts';
+import { FOUNDATION_MEMBERS } from './members/foundation.ts';
+import { PAGES_MEMBERS } from './members/pages.ts';
+import { CONTENT_MEMBERS } from './members/content.ts';
+import { FACTS_MEMBERS } from './members/facts.ts';
+import { DOCTOR_MEMBERS } from './members/doctor.ts';
+import { CYCLE_MEMBERS } from './members/cycle.ts';
+import { PERSISTENCE_MEMBERS } from './members/persistence.ts';
+import { ACCESS_MEMBERS } from './members/access.ts';
+import { JOBS_MEMBERS } from './members/jobs.ts';
+import { LEDGER_MEMBERS } from './members/ledgers.ts';
 
 export type MemberClass = 'implemented' | Capability;
 
@@ -53,6 +63,8 @@ export const RUST_ENGINE_MEMBERS = {
   getPage: 'pages',
   readPageSnapshot: 'pages',
   readPageSnapshotsBatch: 'pages',
+  readPageTwinCandidates: 'pages',
+  readPageTwinMeta: 'pages',
   putPage: 'pages',
   findDuplicatePage: 'pages',
   findDuplicatePages: 'pages',
@@ -65,6 +77,8 @@ export const RUST_ENGINE_MEMBERS = {
   purgeDeletedPages: 'pages',
   listPages: 'pages',
   findPages: 'pages',
+  // gskills G8: one SQL statement over pages, page_aliases and the read policy; refused as raw SQL until the Rust store serves it.
+  listKnownNames: 'raw_sql',
   countPagesBy: 'pages',
   resolveSlugs: 'pages',
   getAllSlugs: 'pages',
@@ -97,9 +111,28 @@ export const RUST_ENGINE_MEMBERS = {
   // sources
   getSource: 'sources',
   listSourceLocalPaths: 'sources',
+  listCapacityCounters: 'persistence_journal',
+  listLocalPathSources: 'sources',
+  holdPageEmbedding: 'sources',
+  insertSource: 'sources',
+  lockSourceForUpdate: 'sources',
+  readPageSizeRows: 'sources',
+
+  listSourceRoutingRows: 'sources',
+  countDefaultSourceSplit: 'sources',
+  listImportOriginDirs: 'sources',
+  sampleImportedDirSlugs: 'sources',
+  sampleDefaultHashTwinSlugs: 'sources',
+  readSourceRow: 'sources',
+  listSourceRecords: 'sources',
+  listActiveSourceConfigs: 'sources',
+  readSourceIncarnation: 'sources',
+  hasCompanyBrainReceipt: 'sources',
+  readGuestSourceRow: 'sources',
   getSourceStrictness: 'sources',
   listAllSources: 'sources',
   updateSourceConfig: 'sources',
+  markSourceSynced: 'sources',
   // config
   getConfigValues: 'config',
   getConfig: 'config',
@@ -145,6 +178,7 @@ export const RUST_ENGINE_MEMBERS = {
   getChunks: 'chunks',
   getChunkPage: 'chunks',
   getChunkWindows: 'chunks',
+  readSegmentRegions: 'chunks',
   countChunklessPagesWithContent: 'chunks',
   listChunklessPagesWithContent: 'chunks',
   deleteChunks: 'chunks',
@@ -262,6 +296,7 @@ export const RUST_ENGINE_MEMBERS = {
   getRecentSalience: 'salience',
   // health
   countOnboardSignal: 'health',
+  countBrainLivePages: 'health',
   getStats: 'health',
   getHealth: 'health',
   listEnrichCandidates: 'health',
@@ -298,6 +333,7 @@ export const RUST_ENGINE_MEMBERS = {
   readPersistenceBrainId: 'persistence_journal',
   readLocalWriterRow: 'persistence_journal',
   insertLocalWriterRow: 'persistence_journal',
+  ownsSchemaTables: 'persistence_journal',
   readLedgerSource: 'persistence_journal',
   // access_control
   isFolderRestricted: 'access_control',
@@ -328,14 +364,9 @@ export const RUST_ENGINE_MEMBERS = {
   readBodyManifestRows: 'raw_sql',
   readExportPageRows: 'raw_sql',
   readExportWithdrawalLedgerBytes: 'raw_sql',
-  readSegmentedPageHead: 'raw_sql',
   readSegmentedVersionBodyBytes: 'raw_sql',
-  listPageTypesByIds: 'raw_sql',
   listVersionReasonWriters: 'raw_sql',
-  listVersionTrustTiers: 'raw_sql',
   readWithdrawalDiscovery: 'raw_sql',
-  listCoveredSources: 'raw_sql',
-  countSearchVectorRows: 'raw_sql',
   // Queue health reads (engine-sql/jobs-health.ts), answered from the store's job rows (rust/crates/gbrain-store/src/jobs/health.rs).
   listPrivateQueueHealth: 'minion_queue',
   listQueueWedgeCounts: 'minion_queue',
@@ -350,7 +381,6 @@ export const RUST_ENGINE_MEMBERS = {
   // capability list stays as on master; its adapter lands with its native method.
   applyDecideReviewQueue: 'eval_capture',
   applyDecideSweepDeferred: 'eval_capture',
-  attachSourcePath: 'raw_sql',
   closeOpenLoop: 'facts',
   countSegmentedTimelinePages: 'raw_sql',
   countTimelineCommentMarkupRows: 'raw_sql',
@@ -358,21 +388,19 @@ export const RUST_ENGINE_MEMBERS = {
   decideConflictNoEntityCounts: 'eval_capture',
   decideSlotUsage: 'eval_capture',
   deleteDecideState: 'eval_capture',
-  deleteTimelineRows: 'raw_sql',
   ensureDecideState: 'eval_capture',
-  expireMemoryProposals: 'raw_sql',
   getDecideCalibration: 'eval_capture',
   getDecideProposal: 'eval_capture',
   getDecideReviewProposal: 'eval_capture',
   getWorktreeBinding: 'raw_sql',
+  readIgnoredPrivacyLabelPages: 'pages',
+  readLivePageFrontmatter: 'pages',
   hasExtractedEvents: 'raw_sql',
-  hasLabelledOnlyMember: 'raw_sql',
   insertDecideCalibration: 'eval_capture',
   insertDecideProposal: 'eval_capture',
   insertDecideReceipts: 'eval_capture',
   insertDecideReviewProposal: 'eval_capture',
   insertDecideSpend: 'eval_capture',
-  listAccessTokens: 'raw_sql',
   listActiveAccessMembers: 'raw_sql',
   listAwaitingMemoryProposals: 'raw_sql',
   listDecideCalibrations: 'eval_capture',
@@ -390,24 +418,22 @@ export const RUST_ENGINE_MEMBERS = {
   listDueDecideSweepDeferred: 'eval_capture',
   listMemoryProposalRows: 'raw_sql',
   listOpenLoops: 'facts',
+  countOpenLoopsByCounterpartyEmail: 'facts',
+  listPendingCoreEditNotices: 'pages',
+  purgeStaleAppliedCaptures: 'ingest_log',
   listOwnerProposalRows: 'raw_sql',
   listSharedSkillPackRoots: 'raw_sql',
-  listStoredTimelineRowsOrdered: 'raw_sql',
   listSynopsisSourceIds: 'raw_sql',
   listTimelineOrphanPages: 'raw_sql',
-  notifierCoverageRecorded: 'raw_sql',
   pruneDecideReceipts: 'eval_capture',
-  purgeMemoryProposals: 'raw_sql',
   readAdmissionSource: 'raw_sql',
   readDecideState: 'eval_capture',
   readEntityOpenLoops: 'facts',
   readHealthMemoClock: 'raw_sql',
   readMaxTimelineEntryId: 'raw_sql',
   readMemoryProposal: 'raw_sql',
-  readOpCheckpointKeys: 'raw_sql',
   readPendingProposalSummary: 'raw_sql',
   readProposalReviewRates: 'eval_capture',
-  readSourceState: 'raw_sql',
   sampleEffectiveDateSources: 'raw_sql',
   sampleEffectiveDates: 'raw_sql',
   setDecideCalibrationRetired: 'eval_capture',
@@ -418,7 +444,16 @@ export const RUST_ENGINE_MEMBERS = {
   transitionDecideReviewProposal: 'eval_capture',
   upsertDecideState: 'eval_capture',
   upsertOpenLoop: 'facts',
+  ...FOUNDATION_MEMBERS,
+  ...PAGES_MEMBERS,
+  ...CONTENT_MEMBERS,
+  ...FACTS_MEMBERS,
+  ...DOCTOR_MEMBERS,
+  ...CYCLE_MEMBERS,
+  ...PERSISTENCE_MEMBERS,
+  ...ACCESS_MEMBERS,
+  ...JOBS_MEMBERS,
+  ...LEDGER_MEMBERS,
 } as const satisfies Record<keyof BrainEngine, MemberClass>;
 
 export type RustEngineMember = keyof typeof RUST_ENGINE_MEMBERS;
-

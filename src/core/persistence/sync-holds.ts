@@ -326,7 +326,7 @@ export function gitHoldFingerprint(sourceId: string, incarnation: string, path: 
 export const summaryFingerprint = (sourceId: string, incarnation: string) => `${sourceId}:${incarnation}`;
 
 /** Locks the source's summary row (creating it), so hold writes of one source serialize. */
-async function lockSummary(tx: Exec, sourceId: string, incarnation: string): Promise<number> {
+export async function lockSummary(tx: Exec, sourceId: string, incarnation: string): Promise<number> {
   const [row] = await tx.executeRaw<{ count: number | string }>(`INSERT INTO op_checkpoints(op,fingerprint,completed_keys)
       VALUES($1,$2,jsonb_build_array(jsonb_build_object('source_id',$3::text,'incarnation',$4::text,'count',0,'stale',0)))
     ON CONFLICT(op,fingerprint) DO UPDATE SET updated_at=now()
@@ -489,21 +489,6 @@ export async function clearDeletionHold(tx: Exec, input: { sourceId: string; inc
   const hold = await readRow(tx, input.sourceId, input.incarnation, input.path);
   if (!hold || hold.code !== 'file_drift' || fileDriftSide(hold.meta) !== 'deleted') return false;
   return clearGitHold(tx, { ...input, observedAt: hold.observed_at });
-}
-
-/** GBRA-133: a deleted-side `file_drift` or a `concurrent_write` hold whose file is gone from the level and the disk (sync-pass.ts `deletionCandidates`). */
-export interface DeletionCandidate { path: string; page_id: number | null; slug: string | null }
-
-/**
- * GBRA-133: the candidates whose page is no longer live (no live page has its id or its slug), so both sides of the held
- * deletion agree and the stamp releases the hold. One statement; none without candidates.
- */
-export async function settledDeletionHolds(tx: Exec, sourceId: string, candidates: readonly DeletionCandidate[] | undefined): Promise<string[]> {
-  if (!candidates?.length) return [];
-  const live = await tx.executeRaw<{ id: string; slug: string }>('SELECT id::text AS id, slug FROM pages WHERE source_id=$1 AND deleted_at IS NULL AND (id = ANY($2::bigint[]) OR slug = ANY($3::text[]))',
-    [sourceId, candidates.flatMap(c => c.page_id === null ? [] : [c.page_id]), candidates.flatMap(c => c.slug === null ? [] : [c.slug])]);
-  const ids = new Set(live.map(row => row.id)), slugs = new Set(live.map(row => row.slug));
-  return candidates.filter(c => (c.page_id === null || !ids.has(String(c.page_id))) && (c.slug === null || !slugs.has(c.slug))).map(c => c.path);
 }
 
 /** GST-2568: the fingerprints of a source's holds; a managed pass reads them before it runs to count the holds it released (`releasedHoldCount`). */
@@ -1014,6 +999,11 @@ export function gitHoldFix(record: Pick<GitHoldRecord, 'source_id' | 'path' | 'c
         user_message: `${record.path} has a frontmatter tag longer than the ${TAG_MAX_BYTES} bytes a tag can be, so sync holds it and the rest of source ${source} keeps syncing. Shorten that tag or split it into shorter tags, commit, then run gbrain sync --source ${source} --no-pull.`,
         why: 'Tags are stored in an index whose entries have a fixed size limit; no frontmatter repair shortens a tag, and the hold re-screens when the file changes.',
         verify: { argv: ['gbrain', 'sources', 'status', source, '--json'] } };
+    case 'slug_too_long':
+      return { argv: ['gbrain', 'sources', 'status', source, '--json'], consent: [], actor: 'user', requires_exclusive: false, docs: gitHoldDocs(record.code),
+        user_message: `${record.path} would be stored under a page slug over 255 characters, which no later write, delete or repair could name, so sync holds it and the rest of source ${source} keeps syncing. Move it to a shorter path (or give it a shorter slug: line), commit, then run gbrain sync --source ${source} --no-pull.`,
+        why: 'A page slug is at most 255 characters; no repair shortens a path, and the hold re-screens when the file changes. A page an older sync already stored under such a slug can be removed with gbrain delete.',
+        verify: { argv: ['gbrain', 'sources', 'status', source, '--json'] } };
     case 'visibility_noncanonical':
       return { argv: ['gbrain', 'sources', 'status', source, '--json'], consent: [], actor: 'user', requires_exclusive: false, docs: gitHoldDocs(record.code),
         user_message: `${record.path} asks for visibility: private in a spelling page privacy does not read (another case, a block scalar, a list, a flow mapping or a merge key), so sync holds it instead of storing a world-readable page, and the rest of source ${source} keeps syncing. Write visibility: private on its own frontmatter line (lowercase key and value), commit, then run gbrain sync --source ${source} --no-pull.`,
@@ -1422,31 +1412,32 @@ export function recoveredReport(sourceId: string, recovered: { count: number; sa
     why: `${recovered.count} file(s)${prefix ? ` under ${prefix}/` : ''} imported only after quoting unquoted frontmatter values: whatever writes them emits YAML other tools refuse. Fix the generator to quote values (or write through put_page); the preview shows the on-disk quoting fix.` } };
 }
 
-/** #6188: the cursor's running total of files whose fences Tier 1 rewrote (classes and top directories only). */
-export interface FencesTally { count: number; by_class: Record<string, number>; sample_paths: string[]; dirs: Record<string, number> }
+/** #6188: the cursor's running total of files whose fences Tier 1 rewrote; GST-4061 `database_only`: rewrites sync wrote to no file. */
+export interface FencesTally { count: number; by_class: Record<string, number>; sample_paths: string[]; dirs: Record<string, number>; database_only?: number }
 
-/** Folds one normalized file into the cursor's running total. */
-export function addFencesNormalized(previous: FencesTally | undefined, path: string, fixes: ReadonlyArray<{ class: string }>): FencesTally {
+/** Folds one normalized file into the cursor's running total; `databaseOnly` when sync wrote the rewrite to no file. */
+export function addFencesNormalized(previous: FencesTally | undefined, path: string, fixes: ReadonlyArray<{ class: string }>, databaseOnly = false): FencesTally {
   const byClass = { ...(previous?.by_class ?? {}) };
   for (const fix of fixes) byClass[fix.class] = (byClass[fix.class] ?? 0) + 1;
-  const dir = path.includes('/') ? `${path.split('/')[0]}/` : './';
+  const dir = path.includes('/') ? `${path.split('/')[0]}/` : './', stayed = (previous?.database_only ?? 0) + (databaseOnly ? 1 : 0);
   return { count: (previous?.count ?? 0) + 1, by_class: byClass, sample_paths: [...(previous?.sample_paths ?? []), path].slice(0, 5),
-    dirs: { ...(previous?.dirs ?? {}), [dir]: (previous?.dirs?.[dir] ?? 0) + 1 } };
+    dirs: { ...(previous?.dirs ?? {}), [dir]: (previous?.dirs?.[dir] ?? 0) + 1 }, ...(stayed ? { database_only: stayed } : {}) };
 }
 
 /**
- * The sync result's `fences_normalized` (D12): files rewritten and committed,
- * fixes per class, writers by top directory (a file has no receipt principal),
+ * The sync result's `fences_normalized` (D12): files rewritten (GST-4061: `database_only` ones sync wrote to no file
+ * are never called committed), fixes per class, writers by top directory (a file has no receipt principal),
  * and for trusted local callers sample paths and their common directory.
  */
 export function fencesNormalizedReport(sourceId: string, tally: FencesTally | undefined, remote: boolean): FencesNormalized | undefined {
   if (!tally?.count) return undefined;
   const prefix = commonPathPrefix(tally.sample_paths);
   const writers = Object.entries(tally.dirs).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([writer, count]) => ({ writer, count }));
-  return { count: tally.count, by_class: tally.by_class as FencesNormalized['by_class'], writers,
+  const stayed = tally.database_only ?? 0, where = stayed === 0 ? 'and committed' : stayed === tally.count ? 'in the brain only (sync writes no file back to this checkout, so the files keep the malformed fence)' : `(${tally.count - stayed} committed, ${stayed} in the brain only because sync writes no file back to their checkout)`;
+  return { count: tally.count, by_class: tally.by_class as FencesNormalized['by_class'], writers, ...(stayed ? { database_only: stayed } : {}),
     ...(remote ? {} : { sample_paths: tally.sample_paths, common_prefix: prefix }),
     fix: { argv: ['gbrain', 'sources', 'status', sourceId, '--json'], consent: [], actor: 'agent', requires_exclusive: false,
-      why: `${tally.count} file(s)${!remote && prefix ? ` under ${prefix}/` : ''} had a malformed facts or takes fence that sync rewrote losslessly and committed (claims and existing row numbers unchanged); whatever writes them emits fences gbrain has to repair. ${STRUCTURED_WRITE_ADVICE} Re-read a normalized page before editing it.` } };
+      why: `${tally.count} file(s)${!remote && prefix ? ` under ${prefix}/` : ''} had a malformed facts or takes fence that sync rewrote losslessly ${where}, with claims and existing row numbers unchanged; whatever writes them emits fences gbrain has to repair. ${STRUCTURED_WRITE_ADVICE} Re-read a normalized page before editing it.` } };
 }
 
 /**

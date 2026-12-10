@@ -40,9 +40,14 @@ import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, sep } from 'node:path';
 import type { BrainEngine } from '../engine.ts';
+import { BULK_CONFIG_EXCLUDED_PREFIX } from '../config-snapshot.ts';
 import type { Action } from '../agent-output.ts';
 import type { OperationContext } from '../ops/contract.ts';
 import { importFromContent } from '../import-file.ts';
+import { embedStalePages } from '../embed-stale.ts';
+import { embedBatchWithBackoff } from '../embed-retry.ts';
+import { currentEmbeddingSignature } from '../embedding.ts';
+import { embeddingSendBlocked } from '../embedding-disabled.ts';
 import { managedPersistenceEnabled } from '../persistence/ownership.ts';
 import { acceptedPendingReceipt } from '../persistence/accepted-pending.ts';
 import { isTerminalWriteState, type WriteRequestState } from '../persistence/types.ts';
@@ -51,8 +56,8 @@ import { classifyItemFailure } from '../item-failure.ts';
 import { classifyBrainAudience } from '../facts/writeback-audience.ts';
 import { ARCHIVE_ENABLED_KEY, resolveArchiveEnabled } from './archive-default.ts';
 import { listGroups, listMembers } from '../access/members.ts';
-import { ownerMemberId, ownerView } from '../access/owner.ts';
-import { SPEAKER_OWNER_KEY } from '../identity/speaker-owner.ts';
+import { ownerView } from '../access/owner.ts';
+import { SPEAKER_OWNER_KEY, sourceSpeakerOwnerStamp } from '../identity/speaker-owner.ts';
 import { holdPageEmbedding } from '../page-embedding-budget.ts';
 import { PAGE_MAX_BYTES } from '../page-size-policy.ts';
 import type { ParsedSession, TranscriptFormat } from './types.ts';
@@ -78,7 +83,7 @@ export const DEFAULT_ARCHIVE_SOURCE = 'conversations';
 export const DEFAULT_BACKFILL_DAYS_PER_RUN = 30;
 export const DEFAULT_RUN_WINDOW_DAYS = 2;
 export const DEFAULT_QUIET_MINUTES = 180;
-const LEDGER_PREFIX = 'transcripts.archive.ledger.';
+const LEDGER_PREFIX = BULK_CONFIG_EXCLUDED_PREFIX;
 const PIN_PREFIX = 'transcripts.archive.pinned_timezone.';
 const LEGACY_PREFIX = 'transcripts.archive.legacy.';
 /** The audience (personal or shared) the archive last ran under, per configured source. */
@@ -227,6 +232,8 @@ export interface ArchiveRunResult {
   fix?: Action;
   /** The run reached deadlineAtMs and left conversations for the next run. */
   stopped_at_deadline?: boolean;
+  /** Present when mode='run' was called with embed: true (GST-5928). */
+  embedded?: { pages: number; chunks: number; skipped?: string; failed?: number; aborted?: boolean };
 }
 
 export interface ArchiveRunOpts {
@@ -237,6 +244,12 @@ export interface ArchiveRunOpts {
   sourceId?: string;
   readers?: ArchiveReader[];
   now?: Date;
+  /** Override transcripts.archive.quiet_minutes for this run (0 releases same-day open-day holds immediately). */
+  quietMinutes?: number;
+  /** Opt-in live-session archive embedding for mode='run' (releases archive_open_day holds and embeds touched pages). */
+  embed?: boolean;
+  /** Injectable batch embedding function for deterministic tests. */
+  embedFn?: (texts: string[], opts: { abortSignal?: AbortSignal }) => Promise<Float32Array[]>;
   /** The CLI's trusted-local context: managed brains write through the coordinator with it. */
   context?: OperationContext;
   /** Builds that context for the archive source once it exists (the CLI passes its makeContext); called only on a managed brain. */
@@ -249,6 +262,8 @@ export interface ArchiveRunOpts {
   deadlineAtMs?: number;
   /** Repository path: import the committed files (default an in-process sync of the source). */
   syncSource?: (engine: BrainEngine, sourceId: string, root: string) => Promise<void>;
+  /** Reads the audience again before each day is published (a repository batch: before its files); a run on a personal brain that turned shared stops with archive_audience_changed. */
+  recheckAudienceEachDay?: boolean;
 }
 
 const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
@@ -267,7 +282,7 @@ export async function setArchiveEnabled(engine: BrainEngine, on: boolean): Promi
   await engine.setConfig(ARCHIVE_ENABLED_KEY, on ? 'true' : 'false');
 }
 
-async function configuredSource(engine: BrainEngine, sourceId?: string): Promise<string> {
+export async function configuredSource(engine: BrainEngine, sourceId?: string): Promise<string> {
   return sourceId ?? ((await engine.getConfig(ARCHIVE_SOURCE_KEY))?.trim() || DEFAULT_ARCHIVE_SOURCE);
 }
 
@@ -289,6 +304,11 @@ const daySignature = (ids: Iterable<string>) => sha256([...new Set(ids)].sort().
 function positiveInt(value: string | null, fallback: number): number {
   const n = Number(value?.trim());
   return Number.isSafeInteger(n) && n > 0 ? n : fallback;
+}
+
+function nonNegativeInt(value: string | null, fallback: number): number {
+  const n = Number(value?.trim());
+  return Number.isSafeInteger(n) && n >= 0 ? n : fallback;
 }
 
 function ledgerKey(sourceId: string, harness: string, hash: string, day: string): string {
@@ -341,9 +361,9 @@ async function archiveTimeZone(engine: BrainEngine, sourceId: string): Promise<{
 }
 
 /** unproven: the brain reads as personal only because its client-usage check failed, so it may still be shared. */
-interface Privacy { shared: boolean; owner: string | null; unproven?: boolean }
+export interface Privacy { shared: boolean; owner: string | null; unproven?: boolean }
 
-async function resolvePrivacy(engine: BrainEngine): Promise<Privacy> {
+export async function resolvePrivacy(engine: BrainEngine): Promise<Privacy> {
   const { loadConfigFileOnly } = await import('../config.ts');
   const audience = await classifyBrainAudience(engine, loadConfigFileOnly());
   const enabled = (await listMembers(engine)).filter(m => m.status === 'enabled').length;
@@ -409,13 +429,29 @@ export interface ArchiveRescopeSkip { code: 'archive_rescope_owner_unset' | 'arc
  * Runs the owner-only re-scope for a brain archived while personal that is now shared, whether or not the archive is
  * still on (an unset switch resolves off once the brain is shared). Returns whether one was due.
  */
-export async function reconcileArchiveAudience(engine: BrainEngine, sourceId?: string): Promise<boolean> {
+export async function reconcileArchiveAudience(engine: BrainEngine, sourceId?: string, holdsRunLock = false): Promise<boolean> {
   const configured = await configuredSource(engine, sourceId);
   if (await engine.getConfig(`${AUDIENCE_PREFIX}${configured}`) !== 'personal') return false;
   const privacy = await resolvePrivacy(engine);
   if (!privacy.shared) return false;
-  await reconcileAudience(engine, configured, privacy);
+  await (holdsRunLock ? reconcileAudience(engine, configured, privacy) : reconcileWithoutRunLock(engine, configured, privacy));
   return true;
+}
+
+/**
+ * reconcileAudience for a caller that does not hold the source's run lock (an archive run on the <source>-owner twin,
+ * or one that found the archive off): the audience is recorded only under that lock. While another run holds it, that
+ * run may have started on the personal brain and still be writing pages with no readers, so the rules apply and the
+ * audience stays recorded personal, and the next run re-scopes what that run wrote (archive_rescope_pending).
+ */
+async function reconcileWithoutRunLock(engine: BrainEngine, sourceId: string, privacy: Privacy): Promise<void> {
+  const { withRefreshingLock, LockUnavailableError } = await import('../db-lock.ts');
+  try {
+    await withRefreshingLock(engine, ARCHIVE_LOCK_PREFIX + sourceId, () => reconcileAudience(engine, sourceId, privacy));
+  } catch (err) {
+    if (!(err instanceof LockUnavailableError)) throw err;
+    await reconcileAudience(engine, sourceId, privacy, false);
+  }
 }
 
 /**
@@ -437,7 +473,7 @@ export async function rescopeArchiveOnShared(engine: BrainEngine): Promise<Array
   for (const { key } of rows) {
     const sourceId = key.slice(AUDIENCE_PREFIX.length);
     try {
-      if (!await withRefreshingLock(engine, ARCHIVE_LOCK_PREFIX + sourceId, () => reconcileArchiveAudience(engine, sourceId))) continue;
+      if (!await withRefreshingLock(engine, ARCHIVE_LOCK_PREFIX + sourceId, () => reconcileArchiveAudience(engine, sourceId, true))) continue;
     } catch (err) {
       if (!(err instanceof LockUnavailableError)) throw err;
       await reconcileAudience(engine, sourceId, privacy, false);
@@ -651,33 +687,67 @@ async function readReaders(engine: BrainEngine, readers: ArchiveReader[], scanOp
 
 export async function runTranscriptArchive(engine: BrainEngine, opts: ArchiveRunOpts): Promise<ArchiveRunResult> {
   const dryRun = opts.dryRun === true;
-  const enabled = await archiveEnabled(engine);
-  if (!enabled && !dryRun) {
-    await reconcileArchiveAudience(engine, opts.sourceId);
+  const off = async (holdsRunLock = false) => {
+    await reconcileArchiveAudience(engine, opts.sourceId, holdsRunLock);
     return emptyResult(opts.mode, {
       source_id: await configuredSource(engine, opts.sourceId),
       message: 'The conversation archive is off on this brain, so nothing was read or written. It stays off until the owner turns it on (a shared brain is only offered it).',
       fix: offFix,
     });
-  }
+  };
+  const enabled = await archiveEnabled(engine);
+  if (!enabled && !dryRun) return off();
   const { sourceId, privacy } = await effectiveSource(engine, opts.sourceId);
   if (dryRun) return archiveSource(engine, opts, { enabled, sourceId, privacy });
-  if (privacy.unproven) {
-    const { opError } = await import('../ops/contract.ts');
-    throw opError('archive_audience_unproven', 'The brain\'s audience could not be checked (its client-usage read failed), so the conversation archive wrote nothing: a page written as personal could be open to other members.',
-      'Rerun gbrain transcripts archive run; if it repeats, declare the audience with gbrain config set brain.audience personal|shared.');
-  }
+  const { opError } = await import('../ops/contract.ts');
+  const unproven = () => opError('archive_audience_unproven', 'The brain\'s audience could not be checked (its client-usage read failed), so the conversation archive wrote nothing: a page written as personal could be open to other members.',
+    'Rerun gbrain transcripts archive run; if it repeats, declare the audience with gbrain config set brain.audience personal|shared.');
+  if (privacy.unproven) throw unproven();
   // One run per source at a time: a run decides from the ledger it read at its start, so an overlapping run could publish
   // older history over what the other run just wrote.
   const { withRefreshingLock, LockUnavailableError } = await import('../db-lock.ts');
   try {
-    return await withRefreshingLock(engine, ARCHIVE_LOCK_PREFIX + sourceId, signal => archiveSource(engine, opts, { enabled, sourceId, privacy, signal }));
+    return await withRefreshingLock(engine, ARCHIVE_LOCK_PREFIX + sourceId, async signal => {
+      // The audience and the archive switch are read again under the lock: a member add or audience change that finished
+      // after the reads above re-scoped under this lock and recorded the brain shared, so writing with the earlier reads
+      // would publish pages with no readers, or archive a shared brain whose unset switch now resolves off.
+      const locked = await effectiveSource(engine, opts.sourceId);
+      if (locked.sourceId !== sourceId) {
+        throw opError('archive_audience_changed', 'The brain\'s audience changed while the conversation archive was starting, so it now archives into source ' + locked.sourceId + ' instead of ' + sourceId + '; this run read and wrote nothing.',
+          'Rerun gbrain transcripts archive run.');
+      }
+      if (locked.privacy.unproven) throw unproven();
+      if (!await archiveEnabled(engine)) return off(sourceId === await configuredSource(engine, opts.sourceId));
+      return archiveSource(engine, opts, { enabled: true, sourceId, privacy: locked.privacy, signal });
+    });
   } catch (err) {
     if (!(err instanceof LockUnavailableError)) throw err;
-    const { opError } = await import('../ops/contract.ts');
     throw opError('archive_run_busy', 'Another conversation archive run holds source ' + sourceId + ', so this run read and wrote nothing.',
       'Wait for the other run to finish, then rerun; gbrain status --section locks --json shows the holder.');
   }
+}
+
+/** Keep pre-upgrade archive hash when only speaker_owner or cron_job frontmatter stamps changed (GST-3216 / GST-5464). */
+function maybeKeepPlainArchiveDay(
+  beforeHash: string | undefined,
+  dayInput: Parameters<typeof renderArchiveDay>[0],
+  rendered: ReturnType<typeof renderArchiveDay>,
+  contentHash: string,
+): { rendered: ReturnType<typeof renderArchiveDay>; contentHash: string } {
+  const hasOwner = rendered.parts.some(p => p.frontmatter[SPEAKER_OWNER_KEY]);
+  const hasCron = Boolean(dayInput.channel?.verified && dayInput.channel?.cronJob);
+  if (!beforeHash || beforeHash === contentHash || (!hasOwner && !hasCron)) return { rendered, contentHash };
+  const variants = [
+    ...(hasCron ? [{ omitCronJobStamp: true as const }] : []),
+    ...(hasOwner ? [{ owner: undefined }] : []),
+    ...(hasCron && hasOwner ? [{ owner: undefined, omitCronJobStamp: true as const }] : []),
+  ];
+  for (const v of variants) {
+    const plain = renderArchiveDay({ ...dayInput, ...v });
+    const plainHash = sha256(plain.parts.map(p => p.content).join('\u0000'));
+    if (plainHash === beforeHash) { Object.assign(dayInput, v); return { rendered: plain, contentHash: plainHash }; }
+  }
+  return { rendered, contentHash };
 }
 
 async function archiveSource(engine: BrainEngine, opts: ArchiveRunOpts, ctx: { enabled: boolean; sourceId: string; privacy: Privacy; signal?: AbortSignal }): Promise<ArchiveRunResult> {
@@ -692,7 +762,10 @@ async function archiveSource(engine: BrainEngine, opts: ArchiveRunOpts, ctx: { e
   // A dry run builds no write context, but reports the write path the real run would take with the same options.
   const managed = (dryRun ? !!(opts.context ?? opts.makeContext) : !!context) && await managedPersistenceEnabled(engine);
   const writeMode: ArchiveRunResult['write_mode'] = managed ? 'coordinator' : (!privacy.shared && isGitRepo(source.local_path) ? 'repo' : 'database');
-  if (!dryRun) await reconcileAudience(engine, await configuredSource(engine, opts.sourceId), privacy);
+  if (!dryRun) {
+    const configured = await configuredSource(engine, opts.sourceId);
+    await (configured === sourceId ? reconcileAudience(engine, configured, privacy) : reconcileWithoutRunLock(engine, configured, privacy));
+  }
   const tz = await archiveTimeZone(engine, sourceId);
   if (!tz.pinned && !dryRun) await engine.setConfig(PIN_PREFIX + sourceId, tz.timezone);
   const today = localDay(now.toISOString(), tz.timezone);
@@ -777,8 +850,10 @@ async function archiveSource(engine: BrainEngine, opts: ArchiveRunOpts, ctx: { e
 
   const redact = opts.redact ?? ((s: ParsedSession) => redactSession(s, { patterns }));
   const pageCeiling = dryRun ? Math.floor(PAGE_MAX_BYTES * PAGE_CEILING_FILL) : await transcriptPageCeiling(engine);
-  const ownerMember = dryRun ? null : await ownerMemberId(engine);
-  const quietMs = positiveInt(await engine.getConfig(ARCHIVE_QUIET_MINUTES_KEY), DEFAULT_QUIET_MINUTES) * 60_000;
+  const ownerStamp = dryRun ? { member: null } : await sourceSpeakerOwnerStamp(engine, sourceId);
+  const quietMs = await resolveArchiveQuietMs(engine, opts.quietMinutes);
+  const embedLive = opts.mode === 'run' && opts.embed === true;
+  const embedSlugs = new Set<string>();
   const groups = new Map<string, boolean>();
   const pending: ArchiveDayOutcome[] = [];
   const pendingKey = INDEX_PENDING_PREFIX + sourceId;
@@ -788,11 +863,14 @@ async function archiveSource(engine: BrainEngine, opts: ArchiveRunOpts, ctx: { e
   const flushBatch = async () => {
     if (!batch.length) return;
     if (ctx.signal?.aborted) throw ctx.signal.reason;
-    await flushWrites(engine, opts, { sourceId, writeMode, root: source.local_path, context }, batch);
+    await flushWrites(engine, opts, { sourceId, writeMode, root: source.local_path, context, shared: privacy.shared }, batch);
     for (const w of batch) {
       if ((w.outcome.status !== 'written' && w.outcome.status !== 'accepted') || !w.ledger) continue;
       ledger.set(w.ledger.harness + '.' + w.ledger.conversation_key_hash + '.' + w.ledger.day, w.ledger);
       touched.add(w.outcome.day);
+      if (embedLive && w.outcome.status === 'written') {
+        for (const part of w.parts) embedSlugs.add(part.slug);
+      }
     }
     if (!dryRun && touched.size) await engine.setConfig(pendingKey, JSON.stringify([...touched].sort()));
     batch = [];
@@ -845,11 +923,11 @@ async function archiveSource(engine: BrainEngine, opts: ArchiveRunOpts, ctx: { e
       const complete = outcome.day < today;
       const ids = [...new Set(slice.indexes.map(i => archiveMessageId(raw[i]!)))];
       const lastTs = slice.messages[slice.messages.length - 1]?.timestamp;
-      const quiet = !!lastTs && now.getTime() - Date.parse(lastTs) >= quietMs;
-      const hold: DayWrite['hold'] = opts.mode === 'backfill' ? 'backfill' : (!complete && !quiet ? 'open' : 'release');
+      const quiet = quietMs === 0 || (!!lastTs && now.getTime() - Date.parse(lastTs) >= quietMs);
+      const hold: DayWrite['hold'] = opts.mode === 'backfill' ? 'backfill' : (embedLive || complete || quiet ? 'release' : 'open');
       const dayInput = {
         harness: conv.harness, conversationKey: conv.conversationKey, ...(conv.scopeKey ? { scopeKey: conv.scopeKey } : {}), channel: conv.channel, day: outcome.day, timezone: tz.timezone,
-        redacted, slice, complete, partTargetBytes: pageCeiling, readableBy, owner: { member: ownerMember } as SpeakerOwnerStamp | undefined,
+        redacted, slice, complete, partTargetBytes: pageCeiling, readableBy, owner: (ownerStamp ?? undefined) as SpeakerOwnerStamp | undefined, ...(patterns.length ? { redactionPatterns: patterns } : {}),
       };
       let rendered = renderArchiveDay(dayInput);
       let contentHash = sha256(rendered.parts.map(p => p.content).join('\u0000'));
@@ -860,13 +938,11 @@ async function archiveSource(engine: BrainEngine, opts: ArchiveRunOpts, ctx: { e
       });
       const before = prior(outcome.day);
       // GST-3216: a day archived before speaker_owner existed gets the marker only on a write it needs anyway; adding
-      // it alone would rewrite every archived day of a session that is read again. `gbrain identity backfill` adds it.
-      if (before?.hash && before.hash !== contentHash && rendered.parts.some(p => p.frontmatter[SPEAKER_OWNER_KEY])) {
-        const plain = renderArchiveDay({ ...dayInput, owner: undefined });
-        const plainHash = sha256(plain.parts.map(p => p.content).join('\u0000'));
-        if (plainHash === before.hash) { rendered = plain; contentHash = plainHash; dayInput.owner = undefined; }
-      }
-      const lost = before?.ids ? before.ids.some(id => !ids.includes(id)) : (before?.messages ?? 0) > rendered.messages;
+      // it alone would rewrite every archived day of a session that is read again (`gbrain identity backfill` covers
+      // stored Google and iMessage connector pages, not archived transcript days).
+      ({ rendered, contentHash } = maybeKeepPlainArchiveDay(before?.hash, dayInput, rendered, contentHash));
+      const allowMutableRewrite = conv.harness === 'gemini-cli' && (conv.session.meta.raw as { mutable_clean_parse?: unknown } | undefined)?.mutable_clean_parse === true;
+      const lost = !allowMutableRewrite && (before?.ids ? before.ids.some(id => !ids.includes(id)) : (before?.messages ?? 0) > rendered.messages);
       if (before?.hash && lost) {
         outcome.status = 'kept';
         outcome.message = 'the source no longer holds every message the archive wrote for this day (a reset or compaction); the archived page is kept';
@@ -880,6 +956,7 @@ async function archiveSource(engine: BrainEngine, opts: ArchiveRunOpts, ctx: { e
           await writeLedger(engine, { ...rest, hash: pending.hash, complete: pending.complete });
           outcome.status = 'unchanged';
           if (hold === 'release') await releaseOpenDayHold(engine, sourceId, rendered.parts.map(p => p.slug));
+          if (embedLive) for (const part of rendered.parts) embedSlugs.add(part.slug);
           continue;
         }
         if (states.length === before.pending.requests.length && states.every(s => s === 'committed' || !isTerminalWriteState(s as WriteRequestState))) { outcome.status = 'accepted'; continue; }
@@ -888,6 +965,7 @@ async function archiveSource(engine: BrainEngine, opts: ArchiveRunOpts, ctx: { e
         outcome.status = 'unchanged';
         if (before.redaction !== redactionVersion) await writeLedger(engine, { ...before, redaction: redactionVersion });
         if (hold === 'release') await releaseOpenDayHold(engine, sourceId, rendered.parts.map(p => p.slug));
+        if (embedLive) for (const part of rendered.parts) embedSlugs.add(part.slug);
         continue;
       }
       const embeddingHold = hold === 'backfill' ? ARCHIVE_BACKFILL_HOLD_REASON : hold === 'open' ? ARCHIVE_OPEN_DAY_HOLD_REASON : undefined;
@@ -925,37 +1003,49 @@ async function archiveSource(engine: BrainEngine, opts: ArchiveRunOpts, ctx: { e
     }
     result.deferred_days = ordered.slice(next).sort();
   }
-  const indexFor = (days: Set<string>, view: Map<string, ArchiveLedgerEntry>): DayWrite[] => [...days].sort().map(day => {
-    const dayEntries: DayIndexEntry[] = [];
-    for (const e of view.values()) {
-      if (e.day !== day || !e.slug || e.held) continue;
-      dayEntries.push({ slug: e.slug, harness: e.harness, messages: e.messages ?? 0 });
-    }
-    const page = renderDayIndex(day, tz.timezone, dayEntries, privacy.shared ? [privacy.owner!] : undefined);
-    return { outcome: { harness: 'index', conversation_key_hash: '', day, status: 'planned', slug: page.slug }, parts: [page], harness: 'index', hold: null, staleSlugs: [] };
-  });
+  const owners = privacy.shared ? [privacy.owner!] : undefined;
   let indexWrites: DayWrite[] = [];
   if (writeMode === 'repo') {
     // A repo commit carries the last batch's days with their index pages, so a small run is one commit.
     const view = new Map(ledger);
     const days = new Set(touched);
     for (const w of batch) if (w.ledger) { view.set(w.ledger.harness + '.' + w.ledger.conversation_key_hash + '.' + w.ledger.day, w.ledger); days.add(w.outcome.day); }
-    indexWrites = indexFor(days, view);
+    indexWrites = buildDayIndexWrites(days, view, tz.timezone, owners);
     batch.push(...indexWrites);
     await flushBatch();
   } else {
     await flushBatch();
     if (touched.size) {
-      indexWrites = indexFor(touched, ledger);
-      await flushWrites(engine, opts, { sourceId, writeMode, root: source.local_path, context }, indexWrites);
+      indexWrites = buildDayIndexWrites(touched, ledger, tz.timezone, owners);
+      await flushWrites(engine, opts, { sourceId, writeMode, root: source.local_path, context, shared: privacy.shared }, indexWrites);
     }
   }
   if (!dryRun && touched.size) await engine.setConfig(pendingKey, JSON.stringify(indexWrites.filter(w => w.outcome.status !== 'written' && w.outcome.status !== 'accepted' && w.outcome.status !== 'unchanged').map(w => w.outcome.day).sort()));
+  recordArchiveOutcomes(result, pending, indexWrites);
+  pastDeadline();
+  if (result.stopped_at_deadline) result.info.push('the run reached its time limit; the conversations it did not reach wait for the next run');
+  if (!dryRun && embedLive) await embedArchivedSlugs(engine, sourceId, embedSlugs, result, opts.embedFn, ctx.signal);
+  if (result.deferred_days.length) result.info.push(result.deferred_days.length + ' older day(s) wait for the next backfill run (' + ARCHIVE_BACKFILL_CAP_KEY + ' caps one run)');
+  return result;
+}
+
+function buildDayIndexWrites(days: Set<string>, view: Map<string, ArchiveLedgerEntry>, timezone: string, owners?: string[]): DayWrite[] {
+  return [...days].sort().map(day => {
+    const dayEntries: DayIndexEntry[] = [];
+    for (const e of view.values()) {
+      if (e.day !== day || !e.slug || e.held) continue;
+      dayEntries.push({ slug: e.slug, harness: e.harness, messages: e.messages ?? 0 });
+    }
+    const page = renderDayIndex(day, timezone, dayEntries, owners);
+    return { outcome: { harness: 'index', conversation_key_hash: '', day, status: 'planned', slug: page.slug }, parts: [page], harness: 'index', hold: null, staleSlugs: [] };
+  });
+}
+
+function recordArchiveOutcomes(result: ArchiveRunResult, pending: ArchiveDayOutcome[], indexWrites: DayWrite[]): void {
   for (const w of indexWrites) {
     if (w.outcome.status === 'written' || w.outcome.status === 'accepted' || w.outcome.status === 'unchanged') result.index_pages.push(w.outcome.slug!);
     else if (w.outcome.status === 'error') result.errors.push({ harness: 'index', reader: 'day-index', code: w.outcome.code ?? 'archive_commit_failed', message: 'the day index ' + w.outcome.slug + ' was not written: ' + (w.outcome.message ?? 'no detail') });
   }
-
   pending.sort((a, b) => b.day.localeCompare(a.day));
   result.days.push(...pending);
   for (const d of pending) {
@@ -968,10 +1058,64 @@ async function archiveSource(engine: BrainEngine, opts: ArchiveRunOpts, ctx: { e
     else if (d.status === 'held') result.held++;
     else if (d.status === 'planned') result.planned++;
   }
-  pastDeadline();
-  if (result.stopped_at_deadline) result.info.push('the run reached its time limit; the conversations it did not reach wait for the next run');
-  if (result.deferred_days.length) result.info.push(result.deferred_days.length + ' older day(s) wait for the next backfill run (' + ARCHIVE_BACKFILL_CAP_KEY + ' caps one run)');
-  return result;
+}
+
+async function resolveArchiveQuietMs(engine: BrainEngine, override?: number): Promise<number> {
+  const minutes = override !== undefined && Number.isSafeInteger(override) && override >= 0
+    ? override
+    : nonNegativeInt(await engine.getConfig(ARCHIVE_QUIET_MINUTES_KEY), DEFAULT_QUIET_MINUTES);
+  return minutes * 60_000;
+}
+
+async function embedArchivedSlugs(
+  engine: BrainEngine,
+  sourceId: string,
+  slugs: Set<string>,
+  result: ArchiveRunResult,
+  embedFn?: ArchiveRunOpts['embedFn'],
+  signal?: AbortSignal,
+): Promise<void> {
+  if (slugs.size === 0) {
+    result.embedded = result.accepted > 0 && result.written === 0
+      ? { pages: 0, chunks: 0, skipped: 'managed_pending' }
+      : { pages: 0, chunks: 0 };
+    return;
+  }
+  if (!embedFn && await embeddingSendBlocked(engine)) {
+    result.embedded = { pages: 0, chunks: 0, skipped: 'embedding_disabled' };
+    result.info.push('archive embedding skipped: embeddings are disabled for this brain');
+    return;
+  }
+  const baseEmbed = embedFn ?? (async (texts: string[], o: { abortSignal?: AbortSignal }) =>
+    embedBatchWithBackoff(texts, { abortSignal: o.abortSignal }));
+  let providerErrors = 0;
+  let firstError: string | undefined;
+  const trackedEmbed: typeof baseEmbed = async (texts, o) => {
+    try {
+      return await baseEmbed(texts, o);
+    } catch (err) {
+      providerErrors++;
+      if (firstError === undefined) firstError = err instanceof Error ? err.message : String(err);
+      throw err;
+    }
+  };
+  const embedSig = currentEmbeddingSignature();
+  const emb = await embedStalePages(engine, [...slugs], sourceId, {
+    ...(signal ? { signal } : {}),
+    ...(embedSig !== null ? { embeddingSignature: embedSig } : {}),
+    embedFn: trackedEmbed,
+  });
+  result.embedded = {
+    pages: emb.pagesProcessed,
+    chunks: emb.embedded,
+    ...(providerErrors > 0 ? { failed: providerErrors } : {}),
+    ...(emb.aborted ? { aborted: true } : {}),
+  };
+  if (emb.aborted) {
+    result.errors.push({ harness: 'archive', reader: 'embed', code: 'archive_embed_aborted', message: 'archive embedding aborted before finishing all archived pages' });
+  } else if (providerErrors > 0) {
+    result.errors.push({ harness: 'archive', reader: 'embed', code: 'archive_embed_failed', message: `archive embedding failed on ${providerErrors} batch(es): ${firstError ?? 'unknown error'}` });
+  }
 }
 
 function readDays(value: string | null): string[] {
@@ -1006,10 +1150,25 @@ async function releaseOpenDayHold(engine: BrainEngine, sourceId: string | null, 
   await engine.executeRaw("UPDATE page_embedding_budget SET state = 'open', reason = NULL, updated_at = now() WHERE page_id = ANY($1::int[]) AND state = 'held' AND reason = $2", [ids, ARCHIVE_OPEN_DAY_HOLD_REASON]);
 }
 
-async function flushWrites(engine: BrainEngine, opts: ArchiveRunOpts, target: { sourceId: string; writeMode: ArchiveRunResult['write_mode']; root: string | null; context?: OperationContext }, writes: DayWrite[]): Promise<void> {
+/**
+ * The publication-time audience check (recheckAudienceEachDay): a member add or audience change that finished after
+ * the run read the audience under its lock leaves this run's later days unwritten instead of publishing them with no
+ * readers. A brain whose audience can no longer be proven stops the same way.
+ */
+async function assertAudienceUnchanged(engine: BrainEngine, sourceId: string, wasShared: boolean): Promise<void> {
+  const now = await resolvePrivacy(engine);
+  if (now.shared === wasShared && !now.unproven) return;
+  const { opError } = await import('../ops/contract.ts');
+  throw opError('archive_audience_changed', 'The brain\'s audience changed while the conversation archive was writing source ' + sourceId + ', so it stopped before writing the next day; days already written stay as they are and the owner-only re-scope covers them.',
+    'Rerun gbrain transcripts archive run.');
+}
+
+async function flushWrites(engine: BrainEngine, opts: ArchiveRunOpts, target: { sourceId: string; writeMode: ArchiveRunResult['write_mode']; root: string | null; context?: OperationContext; shared?: boolean }, writes: DayWrite[]): Promise<void> {
   const { sourceId, writeMode } = target;
+  const recheck = opts.recheckAudienceEachDay && !opts.dryRun ? () => assertAudienceUnchanged(engine, sourceId, target.shared === true) : null;
   const provenance = (harness: string) => ({ source_kind: 'transcript:' + harness, source_uri: 'archive:' + harness, ingested_via: INGESTED_VIA });
   if (writeMode === 'repo') {
+    if (recheck) await recheck();
     const root = target.root!;
     const paths: string[] = [];
     for (const w of writes) {
@@ -1049,6 +1208,7 @@ async function flushWrites(engine: BrainEngine, opts: ArchiveRunOpts, target: { 
     let submitted = 0;
     for (const w of writes) {
       if (writeMode === 'coordinator' && deadline !== undefined && w.harness !== 'index' && submitted && Date.now() >= deadline) break;
+      if (recheck) await recheck();
       if (w.harness !== 'index') submitted++;
       try {
         const accepted: string[] = [];
@@ -1152,7 +1312,7 @@ export async function archiveStatus(engine: BrainEngine, opts: { sourceId?: stri
 
 // ── adopt-legacy ────────────────────────────────────────────────────────────
 
-const HARNESSES: readonly string[] = ['claude-code', 'codex', 'openclaw', 'hermes', 'grok', 'chatgpt', 'claude-export'];
+const HARNESSES: readonly string[] = ['claude-code', 'codex', 'openclaw', 'hermes', 'grok', 'gemini-cli', 'chatgpt', 'claude-export'];
 
 export interface LegacyDay { harness: string; day: string; file: string }
 export interface AdoptLegacyResult { dir: string; source_id: string; applied: boolean; covered: LegacyDay[]; by_harness: Record<string, number> }

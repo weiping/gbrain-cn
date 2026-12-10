@@ -30,7 +30,8 @@ import {
 export type OwnerIpcRoute = 'local' | 'forward' | 'refuse';
 
 const LOCAL: ReadonlySet<string> = new Set(['kind', 'capabilities', 'connect', 'disconnect', 'reconnect', 'registerBeforeDisconnect']);
-const REFUSE: ReadonlySet<string> = new Set(['transaction', 'transactionDirect', 'withReservedConnection', 'holdSchemaMigrationLock', 'keywordBoundedRead']);
+const REFUSE: ReadonlySet<string> = new Set(['transaction', 'transactionDirect', 'withReservedConnection', 'holdSchemaMigrationLock', 'keywordBoundedRead',
+  'writerReleaseStore', 'groupPublishStore', 'persistenceUpkeepStore', 'topologyStore', 'gitDurabilityStore']);
 
 export const OWNER_IPC_ROUTES: Readonly<Record<RustEngineMember, OwnerIpcRoute>> = Object.fromEntries(
   Object.keys(RUST_ENGINE_MEMBERS).map(member => [member, LOCAL.has(member) ? 'local' : REFUSE.has(member) ? 'refuse' : 'forward']),
@@ -54,8 +55,8 @@ export const OWNER_IPC_CALLBACK_KEYS: ReadonlySet<string> = new Set([
  * until it is added. A local caller sends every forwarded member as before.
  */
 export const OWNER_IPC_REMOTE_READS: ReadonlySet<string> = new Set([
-  'aliasCanonicalRefs', 'batchLoadEmotionalInputs', 'cosinesByChunkIds', 'countChunklessPagesWithContent',
-  'countKeywordPages', 'countOnboardSignal', 'countPagesBy', 'countStaleChunks', 'countStaleFrontmatterKeyPages',
+  'aliasCanonicalRefs', 'batchLoadEmotionalInputs', 'cosinesByChunkIds', 'countChunklessPagesWithContent', 'countPageChunks',
+  'countPendingProjectionPages', 'countKeywordPages', 'countOnboardSignal', 'countPagesBy', 'countStaleChunks', 'countStaleFrontmatterKeyPages',
   'countStalePagesForExtraction', 'countStaleTakes', 'countUnconsolidatedFacts', 'discoverOntologyDimensions',
   'findAnomalies', 'findByTitleFuzzy', 'findCandidateDuplicates', 'findDuplicatePage', 'findDuplicatePages',
   'findOntologyConflicts', 'findOrphanPages', 'findPages', 'findTrajectory', 'generatedPagesIn',
@@ -66,18 +67,25 @@ export const OWNER_IPC_REMOTE_READS: ReadonlySet<string> = new Set([
   'getFactsHealth', 'getFile', 'getHealth', 'getIngestLog', 'getLastSeen', 'getLinks', 'getOnThisDay', 'getOntology',
   'getPage', 'getPageSealState', 'getPageTimestamps', 'getRawData', 'getRecentSalience', 'getSalienceScores',
   'getScorecard', 'getSince', 'getSource', 'getSourceStrictness', 'getStats', 'getTags', 'getTakeEmbeddings',
-  'getTimeline', 'getTimelineForDate', 'getUnverifiedExtractionPageIds', 'getVersions', 'hasSupersedeEdges',
+  'getTimeline', 'getTimelineForDate', 'getUnverifiedExtractionPageIds', 'getVersions', 'hasNonOwnerAccessHolder',
+  'hasSupersedeEdges',
   'isFolderRestricted', 'listActiveTakesForPages', 'listAllPageRefs', 'listAllSources',
   'listChunklessPagesWithContent', 'listConfigKeys', 'listCorpusSample', 'listEmbeddingStateRows',
   'listEnrichCandidates', 'listEntityKeyRows', 'listEvalCandidates', 'listEvalCaptureFailures', 'listFactsByEntity',
   'listFactsBySession', 'listFactsKeyset', 'listFactsSince', 'listFilesForPage', 'listIdentityDecisions',
-  'listLinkSources', 'listPages', 'listPrefixSampledPages', 'listRestrictedIdentityMembers', 'listSourceLocalPaths',
+  'listFactQuotedPageMatches',
+  'listKnownNames', 'listLinkSources', 'listPages', 'listPrefixSampledPages', 'listRestrictedIdentityMembers', 'listSourceLocalPaths',
   'listStaleChunks', 'listStaleFrontmatterKeyPages', 'listStalePagesForExtraction', 'listStaleTakes',
   'listSupersessions', 'listTakes', 'livePageIdsAt', 'loadContradictionsTrend', 'pageCollapseFacts',
-  'pagesLinkingTo', 'readCycleLocks', 'readEmbeddingStateCounts', 'readLedgerSource', 'readLocalWriterRow',
-  'readManagedModeRows', 'readManifest', 'readPageSnapshot', 'readPageSnapshotsBatch', 'readPersistenceBrainId',
-  'readSegmentDerivations', 'readSegmentTexts', 'readTransactionSettings', 'relationalChainHop', 'relationalFanout',
+  'pagesLinkingTo', 'readCycleLocks', 'readEmbeddingStateCounts', 'readLocalWriterRow',
+  'readManagedModeRows', 'readManifest', 'readPageSnapshot', 'readPageSnapshotsBatch',
+  'readPageTwinCandidates', 'readPageTwinMeta', 'readPersistenceBrainId',
+  'readProjectionReadiness', 'readProjectionReadinessGeneration', 'readSegmentDerivations', 'readSegmentTexts', 'readStoredSlugSpellings', 'readTransactionSettings', 'readWindowChunk', 'relationalChainHop', 'relationalFanout',
+  'readLiveAccessTokenScope', 'projectionRebuildProgress',
   'resolveAliases', 'resolveSlugWithAlias', 'resolveSlugWithAliasDetailed', 'resolveSlugs', 'resolveSlugsByPaths',
+  // Part 6 reads that preserve the caller's page scope or return aggregate telemetry only. Keep the diagnostic and
+  // administrative reads local-only: an owner client cannot carry a remote caller's diagnostic authority.
+  'listPageStatusByRef', 'probePageTypes', 'readChatUsage', 'readLongPageSizes', 'readPageReferenceDate', 'readVolunteerUsage',
   'searchKeyword', 'searchKeywordChunks', 'searchKeywordPages', 'searchTakes', 'searchTakesVector', 'searchTitles',
   'searchVector', 'slugsEndingIn', 'sumStaleChunkChars', 'supersedingPageSlugs', 'traverseGraph', 'traversePaths',
   'traversePathsDetailed',

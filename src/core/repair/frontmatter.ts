@@ -208,6 +208,7 @@ function resolution(hold: Pick<ContentRefusal, 'code' | 'reason' | 'key' | 'line
     case 'write_gate_rejected': return `The write gate refused ${path} as external instruction-like content; ask the user whether to edit it, to allow it (gbrain trust allow --source ${sourceId} --uri-prefix ${path}), or whether write_gate.external_mode should stay reject.`;
     case 'rename_held': return `Re-run the preview with --include-ambiguous to re-bind the rename of ${path} to the current page, or restore the old file name.`;
     case 'tag_too_long': return `${path} has a frontmatter tag over the tag size limit, which no repair shortens; shorten it or split it into shorter tags and commit.`;
+    case 'slug_too_long': return `${path} gives its page a slug over 255 characters, which no repair shortens; move it to a shorter path (or give it a shorter slug: line) and commit.`;
     case 'visibility_noncanonical': return `${path} asks for visibility: private in a spelling page privacy does not read, which no repair rewrites; write visibility: private on its own frontmatter line (lowercase) and commit.`;
     case 'readers_noncanonical': return `${path} names its readers with a key page access does not read, which no repair rewrites; write the key as readable_by (lowercase, with an underscore) on its own frontmatter line and commit.`;
     case 'parser_regression': return `This is a gbrain bug: report the gbrain version, ${path} and the code; upgrade, or keep GBRAIN_SYNC_PARSER_REGRESSION=hold set for the process that syncs; never pin a release older than 0.60.305.0.`;
@@ -635,8 +636,7 @@ export const frontmatterRepair: RepairHandler = {
 
 async function rootFor(engine: BrainEngine, repair: ApprovedRepair): Promise<{ root: string; incarnation: string }> {
   if (repair.mode === 'managed') return managedRepairRoot(engine, repair.source_id);
-  const [row] = await engine.executeRaw<{ local_path: string | null }>('SELECT local_path FROM sources WHERE id=$1', [repair.source_id]);
-  const root = row?.local_path ?? (repair.source_id === 'default' ? await engine.getConfig('sync.repo_path') : null);
+  const root = await engine.readSourceLocalPath(repair.source_id) ?? (repair.source_id === 'default' ? await engine.getConfig('sync.repo_path') : null);
   if (!root) throw opError('source_changed', `Source ${repair.source_id} has no local checkout any more, so nothing was written.`, 'Preview the repair again on the host that holds the checkout.');
   return { root, incarnation: '' };
 }

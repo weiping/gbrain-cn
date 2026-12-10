@@ -315,6 +315,8 @@ export interface PageInput {
    * NULL on historical rows that pre-date v0.38.
    */
   ingested_at?: Date | null;
+  /** GST-4056: this write's own channel (never the first-ingest record), stored as pages.content_author (persistence/content-author-schema.ts). */
+  content_author?: string | null;
 }
 
 export interface PageFilters {
@@ -403,6 +405,8 @@ export interface PageFilters {
    * read none of those fields (list_pages).
    */
   listColumnsOnly?: boolean;
+  /** The listing columns plus frontmatter: `compiled_truth` and `timeline` come back as '', so a frontmatter scan never ships page bodies. */
+  omitBodies?: boolean;
   /** #7159: frontmatter equality (search/frontmatter-where.ts). */
   where?: import('./search/frontmatter-where.ts').FrontmatterWhere;
 }
@@ -583,7 +587,14 @@ export interface EnrichCandidatesOpts {
   /** Body-length (chars) below which a page is "thin". */
   thinThreshold: number;
   /** Ordering signal. Whitelisted via ENRICH_ORDER_SQL. */
-  order: 'inbound-links' | 'updated' | 'salience';
+  order: 'inbound-links' | 'updated' | 'salience' | 'owner-contact';
+  /**
+   * `owner-contact` only: the owner's own page. A candidate linked to or from
+   * it scores one more point. The caller resolves it (trusted local only, see
+   * `src/core/identity/owner.ts`); omitted, no candidate gets the point.
+   */
+  ownerSlug?: string;
+  ownerSourceId?: string;
   /** Max rows to return. */
   limit: number;
   /**
@@ -608,6 +619,8 @@ export interface EnrichCandidate {
   body_len: number;
   /** Source-correct inbound-link count (excludes `link_source='mentions'`). */
   inbound_count: number;
+  /** `owner-contact` order only: the score it ranked by (see engine-sql/salience.ts). */
+  contact_score?: number;
 }
 
 /**
@@ -619,7 +632,8 @@ export interface EnrichCandidate {
 export const ENRICH_ORDER_SQL: Record<EnrichCandidatesOpts['order'], string> = {
   'inbound-links': 'inbound_count DESC, p.source_id ASC, p.slug ASC',
   'updated':       'p.updated_at DESC, p.source_id ASC, p.slug ASC',
-  'salience':      'p.emotional_weight DESC, inbound_count DESC, p.source_id ASC, p.slug ASC',
+  'salience':      "CASE WHEN EXISTS (SELECT 1 FROM takes elig_mt JOIN needs_rederive elig_mtnr ON elig_mtnr.derived_table = 'takes' AND elig_mtnr.derived_id = elig_mt.id::text WHERE elig_mt.page_id = p.id) THEN 0 ELSE p.emotional_weight END DESC, inbound_count DESC, p.source_id ASC, p.slug ASC",
+  'owner-contact': 'contact_score DESC, inbound_count DESC, p.source_id ASC, p.slug ASC',
 };
 
 /**
@@ -959,6 +973,9 @@ export interface SearchResult {
    */
   effective_date?: string | null;
   effective_date_source?: string | null;
+  /** 1-based read-projection line range of verified delivered evidence (omitted on unexpanded/fallback/unverified/redacted rows). */
+  line_start?: number;
+  line_end?: number;
   /** RFC 5322 Message-ID projected from allowlisted email frontmatter. */
   message_id?: string;
   /** Gmail thread id projected from allowlisted email frontmatter. */
@@ -1033,6 +1050,8 @@ export interface SearchResult {
   blend_norm_rrf?: number;
   /** Per-row ranking breakdown, set by the `search`/`query` ops only when the caller passes `explain: true`. */
   score_details?: import('./search/explain-formatter.ts').ScoreDetails;
+  /** Query content terms absent from this returned row, set only when the caller passes `explain: true`. */
+  missing_terms?: string[];
   /**
    * v0.46.15 — RAW query↔chunk cosine similarity from cosineReScore's
    * hydration (the active embedding column's space). Absent on keyword-only
@@ -1149,7 +1168,7 @@ export interface SearchResult {
    */
   entity_anchored?: 'entity' | 'linked';
   /** Set on a saved-fact row the `search.query_facts_arm` arm added (search/facts-arm.ts); page_id is 0. `observed`: when it was said; `observed_unavailable`: that read failed; `contested_unavailable`: the facts block's contested lookup failed; `history_unavailable`: its slot-history read failed. */
-  fact_row?: { id: number; valid_from: string; valid_until: string | null; source?: string; from_quoted_page?: true; observed?: string; observed_unavailable?: true; contested_unavailable?: true; history_unavailable?: true };
+  fact_row?: { id: number; valid_from: string | null; valid_until: string | null; source?: string; from_quoted_page?: true; observed?: string; observed_unavailable?: true; contested_unavailable?: true; history_unavailable?: true };
   /** Fact rows only, and what callers see of them: never a page (no slug or id); follow with `follow_up`, read `page_slug` when the entity page exists. */
   result_type?: 'fact'; fact_id?: string; page_slug?: string; follow_up?: { op: 'recall'; args: Record<string, string> };
   /** #7600, #8042: a row of third-party text (a chat page or a fact saved from one), returned fenced as quoted source material with its tool-call blocks summarized (search/transcript-quote.ts). */
@@ -1373,13 +1392,12 @@ export interface SearchOpts extends PageReadPolicy {
    */
   sourceIds?: string[];
   /**
-   * fix/title-retrieval-arm (D2, Reviewer F1): opt-in AND→OR keyword-recall fallback. When true, `searchKeyword`
-   * retries ONCE with OR-of-terms after the strict websearch AND query returns zero rows (strict rows win when
-   * non-empty); unset = strict-AND only. hybridSearch opts in for its keyword arm; precision consumers
-   * (countMentions, link-extraction resolution, eval paths) MUST NOT: OR-matches inflate mention counts and relax
-   * link resolution ("John Smith" matching every John and every Smith). `searchTitles` ignores this flag.
+   * fix/title-retrieval-arm (D2): opt-in AND→OR keyword-recall fallback after strict-AND returns zero rows.
+   * hybridSearch opts in via search.keywordOrFallback; precision consumers MUST NOT. `searchTitles` ignores this flag.
    */
   orFallback?: boolean;
+  /** #11266: opt-in identifier probe and slug-handle lookup in searchKeyword; defaults to `orFallback` when unset. */
+  recallProbes?: boolean;
   /** GST-2762: with orFallback, run only the OR retry, on the first page, and tag its rows `keyword_relaxed` and `keyword_fill`; the keyless any-word fill's own call, which already holds the strict rows. */
   orFill?: boolean;
   /** #6495: hybrid's keyword arm opts in to the Postgres keyword timeout negative cache (postgres-engine/keyword-timeout-cache.ts); PGLite ignores it. */
@@ -2247,8 +2265,8 @@ export interface HybridSearchMeta {
    * and every reranker fail-open path. Surfaced for `gbrain search --explain`.
    */
   relational_rerank_pin?: import('./search/relational-rerank-pin.ts').RelationalRerankPinDecision;
-  /** Multi-hop planner outcome for a 2-3 relation question (status, anchor, per-hop counts, cap). */
-  relational_plan?: import('./search/relational-recall.ts').RelationalPlanMeta;
+  /** Multi-hop planner outcome for a 2-3 relation question (status, anchor, per-hop counts, cap) and caller-parsed inline query operators (sb2-09 PR 2). */
+  relational_plan?: import('./search/relational-recall.ts').RelationalPlanMeta; operators?: import('./search/query-operators.ts').QueryOperatorsMeta;
   /**
    * Ranker wave (Phase E2, Cat 13) — keyword-arm confidence decision:
    * `margin_ratio` (scale-free `top / (top + second)` over the keyword arm's

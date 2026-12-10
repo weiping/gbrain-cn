@@ -69,7 +69,7 @@ function fenceRow(v: Record<string, unknown>, rowNum: number, context: string) {
   return {
     rowNum, claim: String(v.fact), kind: v.kind as never, confidence: Number(v.confidence ?? 1),
     visibility: v.visibility as never, notability: (v.notability ?? 'medium') as never,
-    validFrom: fenceInstant(v.valid_from)!,
+    validFrom: v.valid_from == null ? undefined : fenceInstant(v.valid_from)!,
     validUntil: v.valid_until ? fenceInstant(v.valid_until)! : undefined,
     source: v.source == null ? undefined : String(v.source),
     context,
@@ -99,7 +99,7 @@ function fenceInstant(value: unknown): string | null {
  * have its dates rounded, by the page projection, so it is never moved.
  */
 function roundTrips(v: Record<string, unknown>, context: string): boolean {
-  if (fenceInstant(v.valid_from) === null || v.valid_until != null && fenceInstant(v.valid_until) === null) return false;
+  if (v.valid_from != null && fenceInstant(v.valid_from) === null || v.valid_until != null && fenceInstant(v.valid_until) === null) return false;
   const parsed = parseFactsFence(upsertFactRow('', fenceRow(v, 1, context)).body);
   const cell = parsed.facts[0];
   return parsed.warnings.length === 0 && parsed.facts.length === 1 && cell!.active && cell!.claim === String(v.fact)
@@ -208,9 +208,8 @@ export async function prepareRelinkMutation(engine: BrainEngine, row: WriteReque
     if (target.fixes.length) normalized = { fences_normalized: pageFencesNormalized({ sourceId: row.source_id, slug: row.slug, fixes: target.fixes,
       writer: row.principal_kind, path: snapshot.page.source_path ?? null, remote: row.authority.remote }) };
     const parsed = parseFactsFence(body);
-    const [max] = await engine.executeRaw<{ n: number }>(
-      'SELECT COALESCE(MAX(row_num),0)::int AS n FROM facts WHERE source_id=$1 AND source_markdown_slug=$2', [row.source_id, row.slug]);
-    let next = Math.max(Number(max?.n ?? 0), 0, ...parsed.facts.map(f => f.rowNum)) + 1;
+    const max = await engine.maxFenceRowNum(row.source_id, row.slug);
+    let next = Math.max(max, 0, ...parsed.facts.map(f => f.rowNum)) + 1;
     for (const link of links) {
       const v = link.value;
       const rowNum = next++;

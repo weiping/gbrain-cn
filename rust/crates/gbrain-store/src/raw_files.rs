@@ -1,8 +1,9 @@
 //! Raw source data and files attached to pages: the `raw_data` and `files` tables of the PGLite
 //! engine.
 //!
-//! Members: putRawData, getRawData, upsertFile, getFile, listFilesForPage; the files commands and file operations
-//! are in `ops.rs`.
+//! Members: putRawData, getRawData, upsertFile, getFile, listFilesForPage, and a page purge's
+//! `deletePurgedPageFiles` (`raw_files/purge.rs`); the files commands and file operations are in
+//! `ops.rs`.
 //!
 //! Keys (every record starts with `keys::RAW_FILES`, `r`):
 //! - `r 0x01 <page id u64 BE> 0x00 <source name>` -> `RawRecord` (JSON). One per (page, source),
@@ -30,6 +31,7 @@
 
 use crate::env::iso;
 use crate::error::{CONSTRAINT_VIOLATION, PAGE_NOT_FOUND, Result, StoreError};
+use crate::facts::purge_probe::{EachRow, ProbeCell, ProbeRow, each_json};
 use crate::kv::{KvRead, KvWrite, scan_prefix};
 use crate::links::no_nul;
 use crate::pages::{PageRecord, next_id, read_page, read_page_by_id, scope_sources};
@@ -39,6 +41,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 mod ops;
+pub(crate) mod purge;
 
 const RAW: u8 = 0x01;
 const FILE: u8 = 0x02;
@@ -100,8 +103,8 @@ pub(crate) struct RawRecord {
     pub id: Option<u64>,
     pub page_id: u64,
     pub source: String,
-    #[serde(deserialize_with = "crate::jsonb::de_value")]
-    pub data: Value,
+    /// Keys in jsonb order once read; Postgres's digits when f64 changed them (`jsonb_exact`).
+    pub data: crate::jsonb_exact::Exact<Value>,
     pub fetched_at_us: i64,
 }
 
@@ -127,8 +130,7 @@ pub(crate) struct FileRecord {
     #[serde(default)]
     pub size_bytes: Option<i64>,
     pub content_hash: String,
-    #[serde(deserialize_with = "crate::jsonb::de_value")]
-    pub metadata: Value,
+    pub metadata: crate::jsonb_exact::Exact<Value>,
     pub created_at_us: i64,
 }
 
@@ -320,6 +322,44 @@ pub(crate) fn page_raw_rows(read: &dyn KvRead, page_id: u64) -> Result<Vec<RawRe
     )
 }
 
+/// The `ordinal`th raw_data row of page `page_id` (from 1, in source order) with its key: the store keeps no serial id
+/// on a row, so `gbrain repair secret-spans` names a row by its position among the page's rows
+/// (`readRawDataValue`, `setRawDataValue`).
+fn raw_row_at(
+    read: &dyn KvRead,
+    page_id: u64,
+    ordinal: u64,
+) -> Result<Option<(Vec<u8>, RawRecord)>> {
+    let Some(index) = ordinal.checked_sub(1) else {
+        return Ok(None);
+    };
+    Ok(
+        collect_values::<RawRecord>(read, &raw_page_prefix(page_id))?
+            .into_iter()
+            .nth(usize::try_from(index).unwrap_or(usize::MAX)),
+    )
+}
+
+/// The data of the `ordinal`th raw_data row of page `page_id`, or `None` when the page has fewer rows.
+pub(crate) fn raw_row_data(read: &dyn KvRead, page_id: u64, ordinal: u64) -> Result<Option<Value>> {
+    Ok(raw_row_at(read, page_id, ordinal)?.map(|(_, row)| row.data.into_inner()))
+}
+
+/// `UPDATE raw_data SET data = $data WHERE id = ordinal` for page `page_id`: replaces the row's data and keeps its
+/// source and fetch time. A page with fewer rows changes nothing.
+pub(crate) fn set_raw_row_data(
+    tx: &mut dyn KvWrite,
+    page_id: u64,
+    ordinal: u64,
+    data: Value,
+) -> Result<()> {
+    let Some((key, mut row)) = raw_row_at(&*tx, page_id, ordinal)? else {
+        return Ok(());
+    };
+    row.data = data.into();
+    put_json(tx, &key, &row)
+}
+
 fn collect_values<T: serde::de::DeserializeOwned>(
     read: &dyn KvRead,
     prefix: &[u8],
@@ -387,6 +427,93 @@ pub(crate) fn remove_page_rows(tx: &mut dyn KvWrite, page: &PageRecord) -> Resul
         tx.delete(&key)?;
         if let Some(mut file) = read_file(&*tx, &path)? {
             file.page_id = None;
+            put_file(tx, &file)?;
+        }
+    }
+    Ok(())
+}
+
+/// The first table among `raw_data` and `files` that holds a row of page `page_id` (the twin merge's foreign-key
+/// check: a move onto a missing survivor fails at that table), or none.
+pub(crate) fn first_page_child_table(
+    read: &dyn KvRead,
+    page_id: u64,
+) -> Result<Option<&'static str>> {
+    for (table, prefix) in [
+        ("raw_data", raw_page_prefix(page_id)),
+        ("files", file_page_prefix(page_id)),
+    ] {
+        let mut any = false;
+        scan_prefix(read, &prefix, false, &mut |_, _| {
+            any = true;
+            false
+        })?;
+        if any {
+            return Ok(Some(table));
+        }
+    }
+    Ok(None)
+}
+
+/// The twin merge's `UPDATE raw_data SET page_id = to WHERE page_id = from AND NOT EXISTS (a `to` row of the same
+/// source)`: the twin's raw data of a source the survivor lacks moves to the survivor, and the rest stays on the
+/// twin. A missing `to` page refuses as the foreign key does when a row would move.
+pub(crate) fn move_raw_data(tx: &mut dyn KvWrite, from: u64, to: u64) -> Result<()> {
+    for (key, mut row) in collect_values::<RawRecord>(&*tx, &raw_page_prefix(from))? {
+        let target = raw_key(to, &row.source);
+        if tx.get(&target)?.is_some() {
+            continue;
+        }
+        if read_page_by_id(&*tx, to)?.is_none() {
+            return Err(foreign_key("page_id"));
+        }
+        tx.delete(&key)?;
+        row.page_id = to;
+        put_json(tx, &target, &row)?;
+    }
+    Ok(())
+}
+
+/// The twin merge's `UPDATE files SET page_id = to, page_slug = to_slug WHERE page_id = from`: every file attached to
+/// the twin attaches to the survivor, with its page index entry. A missing `to` page refuses as the foreign key does.
+pub(crate) fn move_files(tx: &mut dyn KvWrite, from: u64, to: u64, to_slug: &str) -> Result<()> {
+    let attached: Vec<(Vec<u8>, String)> = collect_values(&*tx, &file_page_prefix(from))?;
+    if attached.is_empty() {
+        return Ok(());
+    }
+    if from != to && read_page_by_id(&*tx, to)?.is_none() {
+        return Err(foreign_key("page_id"));
+    }
+    for (key, path) in attached {
+        let Some(mut file) = read_file(&*tx, &path)? else {
+            continue;
+        };
+        tx.delete(&key)?;
+        file.page_id = Some(to);
+        file.page_slug = Some(to_slug.to_string());
+        tx.put(&file_page_key(to, file.id), &serde_json::to_vec(&path)?)?;
+        put_file(tx, &file)?;
+    }
+    Ok(())
+}
+
+/// `moveSlugBindings`' attachment step of `updateSlug` (`page-state/rename-alias.ts`): after `page` moved from
+/// `old_slug` to `new_slug` in `source_id`, its files bound to it (`page_id`) and named by the old slug take the new
+/// one. A row with no `page_id` stays: nothing the store keeps proves which page it belonged to.
+pub(crate) fn rename_page_files(
+    tx: &mut dyn KvWrite,
+    source_id: &str,
+    old_slug: &str,
+    new_slug: &str,
+    page: &PageRecord,
+) -> Result<()> {
+    let attached: Vec<(Vec<u8>, String)> = collect_values(&*tx, &file_page_prefix(page.id))?;
+    for (_, path) in attached {
+        if let Some(mut file) = read_file(&*tx, &path)?
+            && file.source_id == source_id
+            && file.page_slug.as_deref() == Some(old_slug)
+        {
+            file.page_slug = Some(new_slug.to_string());
             put_file(tx, &file)?;
         }
     }
@@ -468,7 +595,7 @@ impl Store {
                     id: Some(id),
                     page_id: page.id,
                     source: source.to_string(),
-                    data: data.clone(),
+                    data: data.clone().into(),
                     fetched_at_us: now,
                 };
                 put_json(tx, &key, &record)?;
@@ -480,7 +607,8 @@ impl Store {
     /// `getRawData(slug, source?, { sourceId?, sourceIds?, includeDeleted?, excludePrivate? })`: the
     /// raw data of every page by that slug in scope (`sourceIds` when not empty, else `sourceId`
     /// when not empty, else every source), only `source` when one is given (not empty). Pages that
-    /// are soft deleted are skipped unless `includeDeleted`, and pages the page policy hides always. Rows come in SQL's
+    /// are soft deleted or marked in `needs_rederive` are skipped unless `includeDeleted` (a copy reads them), and pages
+    /// the page policy hides always. Rows come in SQL's
     /// order: page source, then raw-data source, both byte-wise (`COLLATE "C"`). `sourceIds` is a set: a repeated id
     /// returns its rows once.
     pub fn get_raw_data(
@@ -505,7 +633,10 @@ impl Store {
             let Some(page) = read_page(&*read, &id, slug)? else {
                 continue;
             };
-            if page.deleted_at_us.is_some() && !scope.include_deleted {
+            if !scope.include_deleted
+                && (page.deleted_at_us.is_some()
+                    || crate::generations::needs_rederive::page_marked(&*read, page.id)?)
+            {
                 continue;
             }
             if let Some(policy) = &scope.exclude_private
@@ -615,7 +746,7 @@ impl Store {
                     file.mime_type = spec.mime_type.clone();
                     file.size_bytes = size_bytes;
                     file.content_hash = content_hash.clone();
-                    file.metadata = metadata.clone();
+                    file.metadata = metadata.clone().into();
                     put_file(tx, &file)?;
                     Ok(UpsertFileResult {
                         id: file.id,
@@ -642,7 +773,7 @@ impl Store {
                         mime_type: spec.mime_type.clone(),
                         size_bytes,
                         content_hash: content_hash.clone(),
-                        metadata: metadata.clone(),
+                        metadata: metadata.clone().into(),
                         created_at_us: self.env.now_micros(),
                     };
                     if let Some(page) = new_page {
@@ -725,6 +856,24 @@ impl Store {
         files.truncate(limit as usize);
         Ok(files.iter().map(FileRecord::to_json).collect())
     }
+}
+
+/// The `files` rows as the table probe of a fact purge's receipt reads them (`facts/purge_probe.rs`): every source's, keyed by path.
+pub(crate) fn probe_files(read: &dyn KvRead, f: EachRow) -> Result<()> {
+    each_json::<FileRecord>(read, &[keys::RAW_FILES, FILE], &mut |_, file| {
+        f(ProbeRow {
+            source_id: Some(file.source_id.clone()),
+            cells: vec![
+                ("source_id", ProbeCell::text(&file.source_id)),
+                ("page_slug", ProbeCell::opt_text(file.page_slug.as_deref())),
+                ("filename", ProbeCell::text(&file.filename)),
+                ("storage_path", ProbeCell::text(&file.storage_path)),
+                ("mime_type", ProbeCell::opt_text(file.mime_type.as_deref())),
+                ("content_hash", ProbeCell::text(&file.content_hash)),
+                ("metadata", ProbeCell::exact(&file.metadata)),
+            ],
+        })
+    })
 }
 
 /// The shadow follow (`seed/follow.rs`): removes the file `id` stored at `storage_path`, with its
@@ -907,5 +1056,63 @@ mod tests {
         let listed = store.list_files_for_page(&json!(id)).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0]["storage_path"], "f/a.png");
+    }
+
+    #[test]
+    fn a_renamed_page_takes_its_bound_files_and_leaves_slug_only_rows() {
+        let store = store();
+        let moved = put(&store, "notes/move-me");
+        let other = put(&store, "notes/other");
+        for (path, page_id) in [
+            ("bound.png", Some(moved)),
+            ("loose.png", None),
+            ("foreign.png", Some(other)),
+        ] {
+            let mut spec = file(path, page_id);
+            spec.page_slug = Some("notes/move-me".into());
+            store.upsert_file(&spec).unwrap();
+        }
+        assert_eq!(
+            store
+                .update_slug("notes/move-me", "notes/moved", None)
+                .unwrap(),
+            1
+        );
+        let slug = |path: &str| {
+            read_file(&*store.read().unwrap(), path)
+                .unwrap()
+                .unwrap()
+                .page_slug
+        };
+        assert_eq!(slug("bound.png").as_deref(), Some("notes/moved"));
+        assert_eq!(slug("loose.png").as_deref(), Some("notes/move-me"));
+        assert_eq!(slug("foreign.png").as_deref(), Some("notes/move-me"));
+    }
+
+    #[test]
+    fn a_slug_only_row_left_by_an_earlier_rename_stays_when_the_name_is_reused() {
+        let store = store();
+        put(&store, "notes/reused");
+        assert_eq!(
+            store
+                .update_slug("notes/reused", "notes/first-owner", None)
+                .unwrap(),
+            1
+        );
+        let mut spec = file("left.png", None);
+        spec.page_slug = Some("notes/reused".into());
+        store.upsert_file(&spec).unwrap();
+        put(&store, "notes/reused");
+        assert_eq!(
+            store
+                .update_slug("notes/reused", "notes/second-owner", None)
+                .unwrap(),
+            1
+        );
+        let slug = read_file(&*store.read().unwrap(), "left.png")
+            .unwrap()
+            .unwrap()
+            .page_slug;
+        assert_eq!(slug.as_deref(), Some("notes/reused"));
     }
 }

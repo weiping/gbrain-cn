@@ -33,7 +33,7 @@ import { createAnthropic } from '@ai-sdk/anthropic';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { z } from 'zod';
 
-import { DEFAULT_CHARS_PER_TOKEN, DEFAULT_SAFETY_FACTOR, embedRequestMaxInputTokens, planEmbedRequests, rerankRequestMaxInputTokens, truncateEmbedInputs } from './embed-batch-plan.ts';
+import { admitSingleEmbedReservation, DEFAULT_CHARS_PER_TOKEN, DEFAULT_SAFETY_FACTOR, capBatchItems, embedRequestMaxInputTokens, planEmbedRequests, rerankRequestMaxInputTokens, runAdmittedEmbedBatches, splitEmbedHalf, truncateEmbedInputs, withAdmittedEmbedBatch } from './embed-batch-plan.ts';
 export { splitByTokenBudget, capBatchItems, NO_BATCH_CAP_SUB_BATCH_ITEMS } from './embed-batch-plan.ts';
 import { BudgetTracker, type BudgetReservation } from '../budget/budget-tracker.ts';
 import { failedCallUsage, recordOnTracker } from './budget-record.ts';
@@ -58,6 +58,8 @@ import {
 } from './recipes/openrouter.ts';
 import { resolveModelDetailed, resolveEffectiveChatModel, resolveEffectiveExpansionModel } from '../model-config.ts';
 import { readLegacyModelPin } from './legacy-model-pin.ts';
+import { repairToolPairing, recordToolLoopResult, type ToolLoopDoomDecision, type ToolLoopDoomController } from './gateway-tool-pairing.ts';
+export { repairToolPairing, type ToolLoopDoomDecision, type ToolLoopDoomController };
 import { snapshotConfigReader } from '../config-snapshot.ts';
 import { clearGatewayModelSources, gatewayModelSource, setGatewayModelSource } from './gateway-model-sources.ts';
 import { parseLlmJson } from '../llm-json.ts';
@@ -132,8 +134,8 @@ import {
 import { logRerankFailure, type RerankFailureReason } from '../rerank-audit.ts';
 import { rerankViaDecide } from './decide/rerank-adapter.ts';
 import { runDecide, type DecideContext, type DecideRequest, type DecideResult } from './decide/index.ts';
-const DEFAULT_EXPANSION_MODEL = 'anthropic:claude-haiku-4-5-20251001';
-const DEFAULT_CHAT_MODEL = 'anthropic:claude-sonnet-4-6';
+const DEFAULT_EXPANSION_MODEL = 'anthropic:claude-haiku-5-5';
+const DEFAULT_CHAT_MODEL = 'anthropic:claude-sonnet-5-5';
 // v0.35.0.0+: reranker runtime fallback. Used only when search.reranker.enabled
 // is set AND no explicit reranker_model is configured. #3657 seam: the value is
 // `DEFAULT_RERANKER_MODEL` imported from ./defaults.ts (ONE constant, shared with
@@ -1247,9 +1249,9 @@ const voyageCompatFetch = (async (input: RequestInfo | URL, init?: RequestInit) 
       }
     }
     if (json.usage && typeof json.usage === 'object' && json.usage.prompt_tokens === undefined) {
-      json.usage.prompt_tokens = typeof json.usage.total_tokens === 'number'
-        ? json.usage.total_tokens
-        : 0;
+      // Usage the provider did not report is unknown, never a measured zero.
+      if (typeof json.usage.total_tokens === 'number') json.usage.prompt_tokens = json.usage.total_tokens;
+      else delete json.usage;
       modified = true;
     }
     if (!modified) return resp;
@@ -1402,9 +1404,9 @@ export const perplexityCompatFetch = (async (input: RequestInfo | URL, init?: Re
       }
     }
     if (json.usage && typeof json.usage === 'object' && json.usage.prompt_tokens === undefined) {
-      json.usage.prompt_tokens = typeof json.usage.total_tokens === 'number'
-        ? json.usage.total_tokens
-        : 0;
+      // Usage the provider did not report is unknown, never a measured zero.
+      if (typeof json.usage.total_tokens === 'number') json.usage.prompt_tokens = json.usage.total_tokens;
+      else delete json.usage;
       modified = true;
     }
     if (!modified) return resp;
@@ -1632,7 +1634,6 @@ export async function embed(texts: string[], opts?: EmbedOpts): Promise<Float32A
   // global default. resolveEmbeddingProvider validates the override at the
   // recipe layer — bad model strings throw AIConfigError with a clear hint.
   const resolveTarget = opts?.embeddingModel ?? getEmbeddingModel();
-  const tracker = __budgetStore.getStore() ?? null;
   const { model, recipe, modelId } = await resolveEmbeddingProvider(resolveTarget);
   const truncated = truncateEmbedInputs(texts);
 
@@ -1656,57 +1657,23 @@ export async function embed(texts: string[], opts?: EmbedOpts): Promise<Float32A
   const envCap = Number.isFinite(envCapRaw) && envCapRaw > 0 ? envCapRaw : undefined;
   // #4616: empty inputs never reach the provider; screenEmbeddings refuses them per item.
   const sent = sendableEmbeddingInputs(truncated);
-  const batches = sent.length ? planEmbedRequests(sent.map(i => truncated[i]!), recipe, effectiveSafetyFactor(recipe), envCap) : [];
+  const planned = sent.length ? planEmbedRequests(sent.map(i => truncated[i]!), recipe, effectiveSafetyFactor(recipe), envCap) : [];
+  // Under a cap or a job's spend guard each provider request is admitted and
+  // settled on its own, so split where the SDK would otherwise split one
+  // invocation into several requests behind a single hold.
+  const bounded = hasAIInvocationGuard() || __budgetStore.getStore()?.cap !== undefined;
+  const perCall: unknown = bounded && planned.length ? await model.maxEmbeddingsPerCall : undefined;
+  const batches = typeof perCall === 'number' && Number.isSafeInteger(perCall) && perCall > 0
+    ? planned.flatMap(batch => capBatchItems(batch, perCall)) : planned;
 
-  // Reserve the worst-case batch tokens after every preflight that can throw
-  // (dims, batch planning), so a config error leaves no hold; record() below settles it.
-  const charsPerToken = recipe.touchpoints?.embedding?.chars_per_token ?? DEFAULT_CHARS_PER_TOKEN;
-  const totalChars = truncated.reduce((s, t) => s + t.length, 0);
-  const reservation = tracker?.reserve({
-    modelId: `${recipe.id}:${modelId}`, estimatedInputTokens: Math.ceil(totalChars / Math.max(charsPerToken, 1)), maxOutputTokens: 0, kind: 'embed', label: 'gateway.embed',
-  });
+  const allEmbeddings = await runAdmittedEmbedBatches(batches, truncated.length, sent, `${recipe.id}:${modelId}`,
+    batch => embedSubBatch(batch, model, providerOpts, expected, recipe, modelId, resolveTarget, opts));
+  return screenEmbeddings(truncated, sent, allEmbeddings, `${recipe.id}:${modelId}`);
+}
 
-  const allEmbeddings: Float32Array[] = [];
-  let _embedThrew = false;
-  // Provider-reported input tokens summed across sub-batches; null as soon as
-  // any sub-batch's provider did not report (all-or-nothing: a partial sum
-  // would undercharge the budget while looking measured).
-  let reportedTokens: number | null = 0;
-  try {
-    for (const batch of batches) {
-      const result = await embedSubBatch(batch, model, providerOpts, expected, recipe, modelId, opts);
-      allEmbeddings.push(...result.embeddings);
-      reportedTokens = reportedTokens !== null && result.reportedTokens !== null
-        ? reportedTokens + result.reportedTokens
-        : null;
-    }
-    return screenEmbeddings(truncated, sent, allEmbeddings, `${recipe.id}:${modelId}`);
-  } catch (err) {
-    _embedThrew = true;
-    throw err;
-  } finally {
-    if (tracker) {
-      // Charge what the provider reported (embedMany surfaces usage.tokens)
-      // when every sub-batch reported it; otherwise fall back to the
-      // chars-per-token estimate over the truncated input. On failure, A3
-      // amended says charge the pessimistic estimate — embed has no output
-      // side, so the input estimate IS the worst case.
-      const measured = !_embedThrew && reportedTokens !== null && reportedTokens > 0
-        ? reportedTokens
-        : null;
-      recordOnTracker(tracker, {
-        modelId: `${recipe.id}:${modelId}`,
-        reservation,
-        requestedModelId: resolveTarget,
-        inputTokens: measured ?? Math.ceil(totalChars / Math.max(charsPerToken, 1)),
-        outputTokens: 0,
-        embeddingDims: expected,
-        kind: 'embed',
-        label: _embedThrew ? 'gateway.embed.failed' : 'gateway.embed',
-        estimated: measured === null,
-      });
-    }
-  }
+/** Only a request-size rejection or a provider's documented unbilled refusal is known not to have billed. */
+function unbilledEmbedAttempt(recipeId: string, err: unknown): boolean {
+  return isTokenLimitError(err) || isUnbilledEmbeddingRejection(recipeId, err);
 }
 
 /**
@@ -1778,10 +1745,12 @@ export function __getShrinkStateForTests(recipeId: string): ShrinkEntry | undefi
  * Embed a single sub-batch with automatic halving on token-limit errors.
  * If the batch is already at MIN_SUB_BATCH and still fails, throws.
  *
- * `reportedTokens` is the provider's usage.tokens for this sub-batch (summed
- * across halves when the batch split), or null when the provider did not
- * report usage — the caller's budget record falls back to the chars-per-token
- * estimate in that case.
+ * Every provider attempt, each half of a split included, holds its own
+ * reservation on the ambient BudgetTracker and settles it to the provider's
+ * reported usage. Under a cap the hold is the request's input ceiling, which
+ * is also what an attempt with unknown usage, or one that may have billed
+ * before failing, is charged; uncapped telemetry uses the chars-per-token
+ * estimate instead.
  */
 async function embedSubBatch(
   texts: string[],
@@ -1790,12 +1759,24 @@ async function embedSubBatch(
   expectedDims: number,
   recipe: Recipe,
   modelId: string,
+  requestedModelId: string,
   opts?: EmbedOpts,
-): Promise<{ embeddings: Float32Array[]; reportedTokens: number | null }> {
+): Promise<Float32Array[]> {
+  const tracker = __budgetStore.getStore() ?? null;
+  const capped = tracker?.cap !== undefined;
+  const servedModel = `${recipe.id}:${modelId}`;
+  const ceiling = embedRequestMaxInputTokens(texts, recipe, modelId);
+  const estimate = Math.ceil(texts.reduce((n, text) => n + text.length, 0) / Math.max(recipe.touchpoints.embedding?.chars_per_token ?? DEFAULT_CHARS_PER_TOKEN, 1));
+  const charge = capped ? ceiling : estimate;
+  return withAdmittedEmbedBatch(tracker, texts, { modelId: servedModel, estimatedInputTokens: charge, maxOutputTokens: 0, kind: 'embed', label: 'gateway.embed' }, opts?.abortSignal,
+    slice => embedSubBatch(slice, model, providerOpts, expectedDims, recipe, modelId, requestedModelId, opts), async reservation => {
+  const record = { modelId: servedModel, reservation, requestedModelId, embeddingDims: expectedDims, kind: 'embed' as const };
   try {
-    const maxRetries = hasAIInvocationGuard() ? 0 : opts?.maxRetries ?? __budgetStore.getStore()?.providerRetries; // PR 4 (Wave B incremental derivation, transcripts): an embed in a metered page step makes only the attempts it reserved for
-    const callTransport = () => invokeAI({ operation: 'gateway.embed', kind: 'embedding', model: `${recipe.id}:${modelId}`,
-      maxInputTokens: embedRequestMaxInputTokens(texts, recipe, modelId), maxOutputTokens: 0, estimatedInputTokens: Math.ceil(texts.reduce((n, text) => n + text.length, 0) / (recipe.touchpoints.embedding?.chars_per_token ?? DEFAULT_CHARS_PER_TOKEN)) }, () => _embedTransport({
+    // A guard or a cap admits one attempt per hold, so the SDK's hidden retries are off; an uncapped metered page step makes only the attempts it reserved for.
+    const maxRetries = hasAIInvocationGuard() || capped ? 0 : opts?.maxRetries ?? tracker?.providerRetries;
+    let sent = false;
+    const callTransport = () => invokeAI({ operation: 'gateway.embed', kind: 'embedding', model: servedModel,
+      maxInputTokens: ceiling, maxOutputTokens: 0, estimatedInputTokens: estimate }, () => (sent = true, _embedTransport({
       model,
       values: texts,
       providerOptions: providerOpts,
@@ -1805,16 +1786,26 @@ async function embedSubBatch(
       // deadline) — shorter wins.
       abortSignal: withDefaultTimeout(opts?.abortSignal, AI_EMBED_TIMEOUT_MS),
       ...(maxRetries !== undefined ? { maxRetries } : {}),
-    }), sdkInvocationUsage, err => isTokenLimitError(err) || isUnbilledEmbeddingRejection(recipe.id, err) ? { inputTokens: 0, outputTokens: 0 } : null);
+    })), sdkInvocationUsage, err => unbilledEmbedAttempt(recipe.id, err) ? { inputTokens: 0, outputTokens: 0 } : null);
     // Carry the threaded input_type across the SDK boundary via
     // __embedInputTypeStore (the adapter strips it from providerOptions —
     // see the store's doc comment). Populated only when dimsProviderOptions
     // actually emitted one, so non-asymmetric paths run store-empty and the
     // fetch shims leave their wire bodies untouched.
     const threadedInputType = providerOpts?.openaiCompatible?.input_type;
-    const result = await (threadedInputType === 'query' || threadedInputType === 'document'
-      ? __embedInputTypeStore.run(threadedInputType, callTransport)
-      : callTransport());
+    let result;
+    try {
+      result = await (threadedInputType === 'query' || threadedInputType === 'document'
+        ? __embedInputTypeStore.run(threadedInputType, callTransport)
+        : callTransport());
+    } catch (err) {
+      if (!sent) tracker?.release(reservation);
+      else recordOnTracker(tracker, { ...record, label: 'gateway.embed.failed', ...failedCallUsage(err, { inputTokens: unbilledEmbedAttempt(recipe.id, err) ? 0 : charge, outputTokens: 0 }) });
+      throw err;
+    }
+    const usageTokens = (result as { usage?: { tokens?: unknown } }).usage?.tokens;
+    const measured = typeof usageTokens === 'number' && Number.isFinite(usageTokens) && usageTokens > 0 ? usageTokens : null;
+    recordOnTracker(tracker, { ...record, label: 'gateway.embed', inputTokens: measured ?? charge, outputTokens: 0, estimated: measured === null });
 
     if (!Array.isArray(result.embeddings) || result.embeddings.length !== texts.length) {
       throw new AIConfigError(
@@ -1831,13 +1822,7 @@ async function embedSubBatch(
     }
 
     recordSubBatchSuccess(recipe);
-    const usageTokens = (result as { usage?: { tokens?: unknown } }).usage?.tokens;
-    return {
-      embeddings: embeddings.map((e: number[]) => new Float32Array(e)),
-      reportedTokens: typeof usageTokens === 'number' && Number.isFinite(usageTokens) && usageTokens > 0
-        ? usageTokens
-        : null,
-    };
+    return embeddings.map((e: number[]) => new Float32Array(e));
   } catch (err) {
     if (isAIInvocationPolicyError(err)) throw err;
     // On token-limit error, tighten the recipe's effective safety factor
@@ -1845,19 +1830,12 @@ async function embedSubBatch(
     // batch to make forward progress without dropping work.
     if (isTokenLimitError(err) && texts.length > MIN_SUB_BATCH) {
       shrinkOnMiss(recipe);
-      const mid = Math.ceil(texts.length / 2);
-      const left = await embedSubBatch(texts.slice(0, mid), model, providerOpts, expectedDims, recipe, modelId, opts);
-      const right = await embedSubBatch(texts.slice(mid), model, providerOpts, expectedDims, recipe, modelId, opts);
-      return {
-        embeddings: [...left.embeddings, ...right.embeddings],
-        reportedTokens: left.reportedTokens !== null && right.reportedTokens !== null
-          ? left.reportedTokens + right.reportedTokens
-          : null,
-      };
+      return splitEmbedHalf(texts, slice => embedSubBatch(slice, model, providerOpts, expectedDims, recipe, modelId, requestedModelId, opts));
     }
     reportEmbeddingAuthFailure(recipe, err);
     throw normalizeAIError(err, `embed(${recipe.id}:${modelId})`, redactKeys, embeddingModelNotFoundHint());
   }
+  });
 }
 
 /** Embed one text (convenience wrapper). */
@@ -1934,7 +1912,7 @@ export async function embedMultimodal(
   const mmModelId = `${recipe.id}:${parsed.modelId}`;
   const charsPerToken = Math.max(recipe.touchpoints.embedding?.chars_per_token ?? DEFAULT_CHARS_PER_TOKEN, 1);
   const estimatedInputTokens = inputs.reduce((n, input) => n + (input.kind === 'text' ? Math.ceil(input.text.length / charsPerToken) : MULTIMODAL_IMAGE_TOKEN_CEILING), 0);
-  const reservation = tracker.reserve({ modelId: mmModelId, estimatedInputTokens, maxOutputTokens: 0, kind: 'embed', label: 'gateway.multimodal' });
+  const reservation = await admitSingleEmbedReservation(tracker, { modelId: mmModelId, estimatedInputTokens, maxOutputTokens: 0, kind: 'embed', label: 'gateway.multimodal' }, opts.abortSignal);
   const usage: { tokens: number | null } = { tokens: 0 };
   try {
     const out = await embedMultimodalUnmetered(inputs, opts, usage);
@@ -3057,61 +3035,7 @@ export function toModelMessages(
   });
 }
 
-/**
- * Last-resort normalization at the `chat()` boundary: back-fill error stubs for
- * any assistant tool-call that isn't answered by the immediately-following
- * tool-result turn. The subagent handler already balances its own transcript
- * (see reconcileGatewayReplay), so this is a no-op there — it exists for the
- * paths reconcile can't reach: a partially-answered turn, a provider that
- * duplicates or drops tool-call IDs (local vLLM), or a `finishReason:'length'`
- * truncation mid-batch. Without it those histories throw
- * AI_MissingToolResultsError inside `generateText`. No-op on balanced input.
- *
- * @internal exported for tests.
- */
-export function repairToolPairing(messages: ChatMessage[]): ChatMessage[] {
-  const out: ChatMessage[] = [];
-  for (let i = 0; i < messages.length; i++) {
-    const m = messages[i];
-    out.push(m);
-    if (typeof m.content === 'string' || m.role !== 'assistant') continue;
-
-    const calls = m.content.filter(
-      (b): b is Extract<ChatBlock, { type: 'tool-call' }> => b.type === 'tool-call',
-    );
-    if (calls.length === 0) continue;
-
-    // v6 only accepts results in the immediately-following message.
-    const next = messages[i + 1];
-    const nextBlocks = next && typeof next.content !== 'string' ? next.content : [];
-    const resolved = new Set(
-      nextBlocks
-        .filter((b): b is Extract<ChatBlock, { type: 'tool-result' }> => b.type === 'tool-result')
-        .map((b) => b.toolCallId),
-    );
-
-    const missing = calls.filter((c) => !resolved.has(c.toolCallId));
-    if (missing.length === 0) continue;
-
-    const stubs: ChatBlock[] = missing.map((c) => ({
-      type: 'tool-result',
-      toolCallId: c.toolCallId,
-      toolName: c.toolName,
-      output: 'tool result unavailable (recovered after interrupted run)',
-      isError: true,
-    }));
-
-    if (resolved.size > 0) {
-      // A tool-result message follows but is incomplete — merge the stubs in.
-      out.push({ role: next!.role, content: [...(nextBlocks as ChatBlock[]), ...stubs] });
-      i++; // the merged message replaces the original; don't emit it twice.
-    } else {
-      // No following tool-result message at all — synthesize one.
-      out.push({ role: 'user', content: stubs });
-    }
-  }
-  return out;
-}
+// repairToolPairing lives in ./gateway-tool-pairing.ts (re-exported above).
 
 export interface ChatResult {
   /** Final text content concatenated from text blocks. */
@@ -3161,6 +3085,8 @@ export interface ChatOpts {
    * LongMemEval evaluate_qa.py setting) so verdicts are reproducible.
    */
   temperature?: number;
+  /** Deterministic sampling seed, threaded verbatim to the AI SDK call (e.g. fixed-card evals). */
+  seed?: number;
   abortSignal?: AbortSignal;
   /**
    * Replaces the default chat backstop (`GBRAIN_AI_CHAT_TIMEOUT_MS`, 300 s)
@@ -3577,7 +3503,7 @@ export async function chat(opts: ChatOpts): Promise<ChatResult> {
   refuseUnscoped();
   await discoverBeforeOpenAICall(opts.model ?? gw().config?.chat_model);
   const fallbackChain = opts.allowFallback === false ? undefined : gw().config?.chat_fallback_chain;
-  if (fallbackChain?.length) return chatWithFallback(opts, opts.model ?? getChatModel(), fallbackChain, chat, { onRefusal: gw().config?.chat_fallback_on_refusal !== false });
+  if (fallbackChain?.length) return chatWithFallback(opts, opts.model ?? getChatModel(), fallbackChain, chat, { onRefusal: gw().config?.chat_fallback_on_refusal === true });
   const tracker = __budgetStore.getStore() ?? null;
   const modelStrEarly = opts.model ?? getChatModel();
 
@@ -3613,18 +3539,59 @@ export async function chat(opts: ChatOpts): Promise<ChatResult> {
   }
 }
 
+/**
+ * Whether `modelStr` can ride the batch lane (src/core/ai/batch/): the native
+ * Anthropic recipe, an API key in this engine's scope and the official
+ * endpoint. Returns the scoped key, or the reason the call keeps the normal route.
+ */
+export function batchLaneEligibility(modelStr: string): { ok: true; apiKey: string; modelId: string } | { ok: false; reason: string } {
+  let resolved: ReturnType<typeof resolveRecipe>;
+  try { resolved = resolveRecipe(modelStr); } catch { return { ok: false, reason: 'unknown_model' }; }
+  const { parsed, recipe } = resolved;
+  if (recipe.implementation !== 'native-anthropic') return { ok: false, reason: `provider ${recipe.id} has no batch route (native Anthropic API keys only)` };
+  let cfg: AIGatewayConfig;
+  try { cfg = configFor(recipe, 'chat'); } catch { return { ok: false, reason: 'the Anthropic provider is not configured for this engine' }; }
+  const apiKey = cfg.env.ANTHROPIC_API_KEY;
+  if (!apiKey) return { ok: false, reason: 'no Anthropic API key in this engine scope' };
+  if (resolveNativeBaseUrl('anthropic', cfg)) return { ok: false, reason: 'a custom Anthropic base URL (proxy) is configured' };
+  return { ok: true, apiKey, modelId: parsed.modelId };
+}
+
+/**
+ * One chat on the batch lane. The request goes to a fresh, uncached native
+ * Anthropic client whose `fetch` is the lane's local capture/replay fetch, so
+ * the cached client an interactive call uses is never touched. Nothing reaches
+ * the network here: no budget reservation or record, no usage row, no
+ * invocation guard, no SDK retry and no fallback model. The lane admits and
+ * settles the money itself, when it submits a batch and when results arrive.
+ */
+export async function chatOnBatchLane(opts: ChatOpts, laneFetch: typeof fetch): Promise<ChatResult> {
+  const { BatchLaneUnsupported } = await import('./batch/errors.ts');
+  refuseUnscoped();
+  if (opts.tools?.length) throw new BatchLaneUnsupported('tool-using calls do not batch');
+  const modelStr = opts.model ?? getChatModel();
+  const eligible = batchLaneEligibility(modelStr);
+  if (!eligible.ok) throw new BatchLaneUnsupported(eligible.reason);
+  const maxOutputTokens = opts.thinking === 'off' ? thinkingOffOutputCap(modelStr, opts.maxTokens ?? defaultMaxOutputTokens(modelStr)) : (opts.maxTokens ?? defaultMaxOutputTokens(modelStr));
+  const model = createAnthropic({ apiKey: eligible.apiKey, fetch: laneFetch }).languageModel(eligible.modelId);
+  return chatAdmitted(opts, {
+    tracker: null, modelStrEarly: modelStr, estimatedInputTokens: 0, maxOutputTokens,
+    chatRecord: { requestedModelId: modelStr, purpose: opts.purpose, label: 'gateway.chat.batch_lane' },
+  }, { model });
+}
+
 /** One admitted chat attempt: the provider call plus its budget record. */
 async function chatAdmitted(opts: ChatOpts, admitted: {
   tracker: BudgetTracker | null; modelStrEarly: string; estimatedInputTokens: number; maxOutputTokens: number;
   chatRecord: { requestedModelId: string; purpose?: string; label: string; reservation?: BudgetReservation };
-}): Promise<ChatResult> {
+}, lane?: { model: any }): Promise<ChatResult> {
   const { tracker, modelStrEarly, estimatedInputTokens, maxOutputTokens, chatRecord } = admitted;
 
   // Test seam: when a test transport is installed, route through it without
   // touching provider resolution, AI SDK, or any network. See
   // __setChatTransportForTests. Production paths see _chatTransport === null.
   if (gw().providers) configFor(resolveRecipe(modelStrEarly).recipe, 'chat');
-  if (_chatTransport) {
+  if (_chatTransport && !lane) {
     let res: ChatResult | null = null;
     let threw: unknown = null;
     try {
@@ -3656,38 +3623,10 @@ async function chatAdmitted(opts: ChatOpts, admitted: {
     }
   }
 
-  // ---- chat fallback chain (chat_fallback_chain) ----
-  // Try the primary model first, then each configured fallback in order. Only
-  // transient/infrastructure errors (timeout, connection, 5xx, 429 — normalized
-  // to AITransientError) advance to the next candidate; AIConfigError (4xx, bad
-  // model id/key) propagates at once. When a chain is configured the SDK's own
-  // per-call retries are disabled so a dead primary fails fast at the chat
-  // timeout and the chain advances (otherwise the SDK burns 3× timeout/model).
-  const _chainCfg = requireConfig();
-  const _fallbackChain = (_chainCfg.chat_fallback_chain ?? []).filter(
-    (m): m is string => typeof m === 'string' && m.trim().length > 0,
-  );
-  const _seen = new Set<string>();
-  const candidates: string[] = [];
-  for (const m of [modelStrEarly, ..._fallbackChain]) {
-    if (m && !_seen.has(m)) { _seen.add(m); candidates.push(m); }
-  }
-  const useFallbackChain = candidates.length > 1;
-
-  // Budget records exactly once per chat() call (success OR final failure), so
-  // declared outside the loop: a failed intermediate candidate must NOT record,
-  // otherwise it would crowd out the successful fallback's real usage.
-  let _budgetRecorded = false;
-  const _recordBudget = (modelLabel: string, usage: { inputTokens: number; outputTokens: number; failed?: boolean; estimated?: boolean }): void => {
-    if (_budgetRecorded) return;
-    _budgetRecorded = true;
-    recordOnTracker(tracker, { ...chatRecord, modelId: modelLabel, ...usage });
-  };
-
-  for (let ci = 0; ci < candidates.length; ci++) {
-    const modelStr = candidates[ci];
-    const isLastCandidate = ci === candidates.length - 1;
-  const { model, recipe, modelId } = await resolveChatProvider(modelStr);
+  const modelStr = modelStrEarly;
+  const { model, recipe, modelId } = lane
+    ? (({ parsed, recipe: r }) => ({ model: lane.model, recipe: r, modelId: parsed.modelId }))(resolveRecipe(modelStr))
+    : await resolveChatProvider(modelStr);
   const cfg = requireConfig();
 
   const supportsCache = chatSupportsPromptCache(recipe, modelId);
@@ -3773,7 +3712,12 @@ async function chatAdmitted(opts: ChatOpts, admitted: {
     }
   }
 
-  // (_budgetRecorded / _recordBudget are declared above, before the fallback loop.)
+  let _budgetRecorded = false;
+  const _recordBudget = (usage: { inputTokens: number; outputTokens: number; failed?: boolean; estimated?: boolean }): void => {
+    if (_budgetRecorded || lane) return;
+    _budgetRecorded = true;
+    recordOnTracker(tracker, { ...chatRecord, modelId: `${recipe.id}:${modelId}`, ...usage });
+  };
 
   // The actual Anthropic system-prompt cache breakpoint. A bare string
   // `system` produces `{ role: 'system', content }` with no `providerOptions`
@@ -3810,21 +3754,21 @@ async function chatAdmitted(opts: ChatOpts, admitted: {
     ? jsonSchemaOutput(opts.responseSchema)
     : undefined;
 
-  const generate = (out: typeof output) => guardedGeneration(modelStr, _generateTextTransport, {
+  const generate = (out: typeof output) => (lane
+    ? (args: any) => _generateTextTransport({ ...args, maxRetries: 0 })
+    : (args: any) => guardedGeneration(modelStr, _generateTextTransport, args))({
     model,
     system: systemParam,
     messages: toModelMessages(repairToolPairing(opts.messages), cacheControlValue) as any,
     tools: opts.tools && opts.tools.length > 0 ? tools : undefined,
     maxOutputTokens,
     ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
+    ...(opts.seed !== undefined ? { seed: opts.seed } : {}),
     output: out,
     // v0.42.20.0 — default a chat timeout (composes with the caller's signal,
     // shorter wins). Covers native-anthropic (the default provider + facts Haiku).
     // Fresh signal per attempt so the schemaless retry gets its own timeout.
     abortSignal: withDefaultTimeout(opts.abortSignal, opts.timeoutMs ?? AI_CHAT_TIMEOUT_MS),
-    // Fallback chain active → no SDK-internal retries: a dead primary fails
-    // fast at the chat timeout so the chain advances to the next model.
-    maxRetries: useFallbackChain ? 0 : undefined,
     providerOptions: Object.keys(providerOptions).length > 0 ? providerOptions : undefined,
     ...(requestHeaders ? { headers: requestHeaders } : {}),
     // PR 4 (Wave B incremental derivation, transcripts): a metered page step sees every attempt it pays for.
@@ -3893,7 +3837,7 @@ async function chatAdmitted(opts: ChatOpts, admitted: {
     const anthropicCache = providerMetadata?.anthropic ?? {};
 
     const { inputTokens: inTok, outputTokens: outTok } = normalizeSdkUsage(usage);
-    _recordBudget(`${recipe.id}:${modelId}`, { inputTokens: inTok, outputTokens: outTok });
+    _recordBudget({ inputTokens: inTok, outputTokens: outTok });
 
     const reasoningTokens = usage.outputTokenDetails?.reasoningTokens ?? usage.reasoningTokens;
     const usageOut = {
@@ -3907,7 +3851,8 @@ async function chatAdmitted(opts: ChatOpts, admitted: {
       ...(typeof reasoningTokens === 'number' && Number.isFinite(reasoningTokens) ? { reasoning_tokens: reasoningTokens } : {}),
     };
     // #4218 success boundary: durable usage ledger (fire-and-forget, fail-open).
-    recordChatUsage({
+    // A batch-lane answer is paid and recorded once, at its batch's settlement.
+    if (!lane) recordChatUsage({
       model: `${recipe.id}:${modelId}`,
       provider: recipe.id,
       usage: { ...usageOut, cache_write_tokens: usageOut.cache_creation_tokens },
@@ -3925,34 +3870,12 @@ async function chatAdmitted(opts: ChatOpts, admitted: {
       providerMetadata,
     };
   } catch (err) {
-    if (isAIInvocationPolicyError(err)) throw err;
-    const normalized = normalizeAIError(err, `chat(${recipe.id}:${modelId})`, redactKeys, gatewayModelNotFoundHint('chat', modelStr));
-    // Fallback chain: a transient/infrastructure error (AITransientError —
-    // timeout, connection, 5xx, 429) advances to the next candidate.
-    // AIConfigError (4xx, bad model id, bad key) throws at once: the same
-    // request would fail identically on a fallback. Intermediate failures are
-    // NOT budget-recorded — only the final outcome records, so a failed
-    // primary doesn't crowd out the successful fallback's real usage.
-    if (!isLastCandidate && normalized instanceof AITransientError) {
-      console.warn(
-        `[gateway.chat] ${recipe.id}:${modelId} transient failure` +
-          ` (${(normalized as Error).message?.slice(0, 140) || normalized.name});` +
-          ` falling back to ${candidates[ci + 1]}`,
-      );
-      continue;
-    }
-    // Last candidate failed, or non-transient error → pessimistic budget
-    // charge (A3 amended: overcount on failure rather than under) + throw.
-    _recordBudget(`${recipe.id}:${modelId}`, failedCallUsage(err, {
-      inputTokens: estimatedInputTokens,
-      outputTokens: maxOutputTokens,
-    }));
-    throw normalized;
+    if (isAIInvocationPolicyError(err) || lane) throw err;
+    // Pessimistic fallback (A3 amended): when err.usage isn't there, charge
+    // the worst-case ceiling — better to overcount on failure than under.
+    _recordBudget(failedCallUsage(err, { inputTokens: estimatedInputTokens, outputTokens: maxOutputTokens }));
+    throw normalizeAIError(err, `chat(${recipe.id}:${modelId})`, redactKeys, gatewayModelNotFoundHint('chat', modelStr));
   }
-  } // end for (chat fallback chain)
-  // Unreachable: the loop returns on first success or throws on the last
-  // candidate's failure. Defensive guard for control-flow exhaustiveness.
-  throw normalizeAIError(new Error('chat: exhausted all fallback candidates'), 'chat');
 }
 
 // ---- Tool loop (v0.38 — D11 + D6/D7 gateway-native subagent path) ----
@@ -4051,7 +3974,10 @@ export interface ToolLoopOpts {
    * with no matching results and non-Anthropic providers rejected the
    * unbalanced history (AI_MissingToolResultsError). Fires per completed round.
    */
-  onToolResultTurn?: (turnIdx: number, messageIdx: number, blocks: ChatBlock[]) => Promise<void>;
+  onToolResultTurn?: (turnIdx: number, messageIdx: number, blocks: ChatBlock[], meta?: { doomStop?: Record<string, unknown> }) => Promise<void>;
+
+  /** Opt-in doom-loop breaker (GST-5462). Omitted by skillopt rollouts. */
+  doomLoop?: ToolLoopDoomController;
 
   /** Optional per-call heartbeat for observability. */
   onHeartbeat?: (event: string, data: Record<string, unknown>) => void;
@@ -4074,7 +4000,7 @@ export type TurnPermit =
   | (() => Promise<void> | void)
   | { release: () => Promise<void> | void; signal?: AbortSignal };
 
-export type ToolLoopStopReason = 'end' | 'length' | 'max_turns' | 'refusal' | 'content_filter' | 'aborted' | 'unrecoverable' | 'empty_response';
+export type ToolLoopStopReason = 'end' | 'length' | 'max_turns' | 'refusal' | 'content_filter' | 'aborted' | 'unrecoverable' | 'empty_response' | 'doom_loop';
 
 export interface ToolLoopResult {
   finalText: string;
@@ -4083,6 +4009,8 @@ export interface ToolLoopResult {
   stopReason: ToolLoopStopReason;
   /** Final messages array including all assistant + tool results. Caller persists if desired. */
   messages: ChatMessage[];
+  /** Server-owned doom-loop stop metadata when stopReason === 'doom_loop'. */
+  doomStop?: Record<string, unknown>;
 }
 
 /**
@@ -4124,6 +4052,7 @@ export async function toolLoop(opts: ToolLoopOpts): Promise<ToolLoopResult> {
   let messageIdx = opts.replayState?.nextMessageIdx ?? 0;
   let finalText = '';
   let stopReason: ToolLoopStopReason = 'end';
+  let terminalDoomStop: Record<string, unknown> | undefined;
 
   while (turnIdx < maxTurns) {
     if (opts.abortSignal?.aborted) {
@@ -4218,23 +4147,29 @@ export async function toolLoop(opts: ToolLoopOpts): Promise<ToolLoopResult> {
 
     // D11 + write-ordering invariant: persist pending → execute → settle.
     const toolResultBlocks: ChatBlock[] = [];
+    let roundDoomStop: Record<string, unknown> | null = null;
     for (let callIdx = 0; callIdx < toolCalls.length; callIdx++) {
       const call = toolCalls[callIdx];
       if (opts.abortSignal?.aborted) {
         stopReason = 'aborted';
         break;
       }
-
-      const handler = handlers.get(call.toolName);
-      if (!handler) {
-        // Tool not registered. Synthesize an error result; don't persist.
+      if (roundDoomStop) {
         toolResultBlocks.push({
           type: 'tool-result',
           toolCallId: call.toolCallId,
           toolName: call.toolName,
-          output: `tool "${call.toolName}" is not in the registry for this subagent`,
+          output: opts.doomLoop?.skipMessage ?? 'Tool call skipped: subagent stopped after detecting a repeated loop.',
           isError: true,
         });
+        continue;
+      }
+
+      const handler = handlers.get(call.toolName);
+      if (!handler) {
+        // Tool not registered. Synthesize an error result; don't persist.
+        const msg = `tool "${call.toolName}" is not in the registry for this subagent`;
+        roundDoomStop = recordToolLoopResult(toolResultBlocks, call, msg, true, turnIdx, assistantMessageIdx, callIdx, opts.doomLoop);
         opts.onHeartbeat?.('tool_failed', { turn_idx: turnIdx, tool_name: call.toolName, error: 'not_registered' });
         continue;
       }
@@ -4267,23 +4202,12 @@ export async function toolLoop(opts: ToolLoopOpts): Promise<ToolLoopResult> {
       // Replay short-circuit: prior outcome wins, idempotent re-execute allowed.
       const prior = opts.replayState?.priorTools.get(gbrainToolUseId);
       if (prior?.status === 'complete') {
-        toolResultBlocks.push({
-          type: 'tool-result',
-          toolCallId: call.toolCallId,
-          toolName: call.toolName,
-          output: prior.output,
-        });
+        roundDoomStop = recordToolLoopResult(toolResultBlocks, call, prior.output, false, turnIdx, assistantMessageIdx, callIdx, opts.doomLoop);
         opts.onHeartbeat?.('tool_replay_complete', { turn_idx: turnIdx, tool_name: call.toolName });
         continue;
       }
       if (prior?.status === 'failed') {
-        toolResultBlocks.push({
-          type: 'tool-result',
-          toolCallId: call.toolCallId,
-          toolName: call.toolName,
-          output: prior.error ?? 'tool failed',
-          isError: true,
-        });
+        roundDoomStop = recordToolLoopResult(toolResultBlocks, call, prior.error ?? 'tool failed', true, turnIdx, assistantMessageIdx, callIdx, opts.doomLoop);
         opts.onHeartbeat?.('tool_replay_failed', { turn_idx: turnIdx, tool_name: call.toolName });
         continue;
       }
@@ -4297,30 +4221,22 @@ export async function toolLoop(opts: ToolLoopOpts): Promise<ToolLoopResult> {
 
       // Step 3: execute (side effect).
       opts.onHeartbeat?.('tool_called', { turn_idx: turnIdx, tool_name: call.toolName });
+      let settledOutput: unknown;
+      let settledIsError = false;
       try {
-        const output = await handler.execute(call.input, opts.abortSignal ?? new AbortController().signal);
+        settledOutput = await handler.execute(call.input, opts.abortSignal ?? new AbortController().signal);
         // Step 4: settle complete.
-        await opts.onToolCallComplete?.(gbrainToolUseId, output);
-        toolResultBlocks.push({
-          type: 'tool-result',
-          toolCallId: call.toolCallId,
-          toolName: call.toolName,
-          output,
-        });
+        await opts.onToolCallComplete?.(gbrainToolUseId, settledOutput);
         opts.onHeartbeat?.('tool_result', { turn_idx: turnIdx, tool_name: call.toolName });
       } catch (err) {
         if (isAIInvocationPolicyError(err)) throw err;
-        const errMsg = err instanceof Error ? err.message : String(err);
-        await opts.onToolCallFailed?.(gbrainToolUseId, errMsg);
-        toolResultBlocks.push({
-          type: 'tool-result',
-          toolCallId: call.toolCallId,
-          toolName: call.toolName,
-          output: errMsg,
-          isError: true,
-        });
-        opts.onHeartbeat?.('tool_failed', { turn_idx: turnIdx, tool_name: call.toolName, error: errMsg });
+        settledOutput = err instanceof Error ? err.message : String(err);
+        settledIsError = true;
+        await opts.onToolCallFailed?.(gbrainToolUseId, settledOutput as string);
+        opts.onHeartbeat?.('tool_failed', { turn_idx: turnIdx, tool_name: call.toolName, error: settledOutput });
       }
+      // Step 5: observe outside settlement error handling so tracker throws never overwrite status='complete'.
+      roundDoomStop = recordToolLoopResult(toolResultBlocks, call, settledOutput, settledIsError, turnIdx, assistantMessageIdx, callIdx, opts.doomLoop);
     }
 
     if (stopReason === 'aborted') break;
@@ -4329,17 +4245,29 @@ export async function toolLoop(opts: ToolLoopOpts): Promise<ToolLoopResult> {
     // persist-before-push mirrors onAssistantTurn's write-ordering: a crash
     // after this leaves a balanced transcript for the next resume.
     const userMessageIdx = messageIdx++;
-    await opts.onToolResultTurn?.(turnIdx, userMessageIdx, toolResultBlocks);
+    await opts.onToolResultTurn?.(turnIdx, userMessageIdx, toolResultBlocks, roundDoomStop ? { doomStop: roundDoomStop } : undefined);
     messages.push({ role: 'user', content: toolResultBlocks });
 
     turnIdx++;
+    if (roundDoomStop) {
+      terminalDoomStop = roundDoomStop;
+      stopReason = 'doom_loop';
+      break;
+    }
   }
 
   if (turnIdx >= maxTurns && stopReason === 'end') {
     stopReason = 'max_turns';
   }
 
-  return { finalText, totalTurns: turnIdx, totalUsage, stopReason, messages };
+  return {
+    finalText,
+    totalTurns: turnIdx,
+    totalUsage,
+    stopReason,
+    messages,
+    ...(terminalDoomStop ? { doomStop: terminalDoomStop } : {}),
+  };
 }
 
 // ---- Reranker (v0.35.0.0+) ----

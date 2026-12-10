@@ -54,6 +54,7 @@ writes_to:
   - writing
   - guides
   - analysis
+when_to_use: "Use when the user asks: \"everything in its right place\", \"eiirp\", \"store this research\", \"put this in the brain\", \"file this properly\"."
 ---
 
 # EIIRP files across the full canonical set — the actual destination
@@ -86,7 +87,6 @@ distinct_from:
     reason: "signal-detector (after explicit automatic-capture opt-in) ambiently captures the USER's ideas + entity mentions on every inbound message. EIIRP's auto-fire gate files the AGENT's own deliverable analysis at reply time. signal-detector runs only after the user's explicit automatic-capture opt-in; EIIRP's gate is always-on. They watch opposite directions of the conversation."
   - name: meeting-ingestion
     reason: "meeting-ingestion (like idea-ingest, media-ingest, voice-note-ingest, book-mirror) is a dedicated pipeline with its own brain-write logic. The auto-fire gate EXEMPTS dedicated-pipeline content — it never double-files."
-when_to_use: "Use when the user asks: \"everything in its right place\", \"eiirp\", \"store this research\", \"put this in the brain\", \"file this properly\"."
 ---
 
 # EIIRP — Everything In Its Right Place
@@ -325,8 +325,7 @@ For each entity mentioned:
 - If not: create with enrichment.
 
 ### 4c. Commit and verify
-After ALL pages are written, run `gbrain sync` (or commit + push in the
-brain repo). Verify every link resolves.
+After ALL pages are written, commit and push in the brain repo; when autopilot is live, verify via `gbrain get <slug>` or `gbrain sync trigger --source <id>`, otherwise run `gbrain sync --source <id> --no-pull`. Verify every link resolves.
 
 ## Phase 5: SKILL GRAPH AUDIT — DRY + MECE on capabilities
 

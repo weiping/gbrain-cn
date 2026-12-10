@@ -13,16 +13,17 @@ import { OperationError, opError } from '../ops/contract.ts';
 import type { Action } from '../agent-output.ts';
 import type { RegistryCode } from '../error-registry.ts';
 import { currentSubmissionAuthority } from '../minions/submission-authority.ts';
+import { recordF6SyncCommitted } from '../facts/f6-incremental.ts';
 import { sealPageTextProjection } from '../page-state/projections.ts';
 import { loadActivePackForEngine } from '../schema-pack/engine-resolution.ts';
-import { authorizeStoredRequest, authorizeWrite, LOCAL_WRITER_SQL } from './authority.ts';
+import { authorizeStoredRequest, authorizeWrite, sharedWriterRow } from './authority.ts';
 import { MIRROR_READ_ONLY_SQL } from './mirror-read-only.ts';
 import { registerEngineView } from './switches.ts';
 import { SLUG_ROOT_MODE_SQL } from '../sync-anchor.ts';
 import { materializeTimeline, prepareCanonicalProjections } from './canonical-projections.ts';
 import { digest, sha256 } from './digest.ts';
 import { admitWriteInTransaction, assertReplayIntent, getWriteRequest, getWriteRequestById, intentDigest, receiptFor } from './journal.ts';
-import { acquireWorktree, containsPath, getWorktreeBinding, probeWorktreeWriter, readManagedMode, WORKTREE_BINDING_SQL, type WorktreeBinding } from './ownership.ts';
+import { acquireWorktree, containsPath, getWorktreeBinding, probeWorktreeWriter, readManagedMode, type WorktreeBinding } from './ownership.ts';
 import { hostIdFor } from './identity.ts';
 import { assertPersistenceAccepting, startPersistenceConsumer, waitForWrite, writeResponse } from './service.ts';
 import { maintenancePublishWaitMs } from './maintenance-wait.ts';
@@ -50,7 +51,7 @@ import { FACTS_FENCE_BEGIN } from '../facts-fence.ts';
 import { TAKES_FENCE_BEGIN } from '../takes-fence.ts';
 import { readJournalLimits } from './limits.ts';
 import { withCoordinatedWrite } from './context.ts';
-import { maintenanceAttribution } from './attribution.ts';
+import { maintenanceAttribution, suppliedTrustMarkerView } from './attribution.ts';
 import { readConnectorV2Cutoff } from './connector-checkpoint-migration.ts';
 import { declarePersistenceProtocol } from './protocol.ts';
 import { intentCarriesPurgedContent } from './purged-intent.ts';
@@ -59,6 +60,8 @@ import { prepareFactsBackstop, type FactsBackstopStatus } from './effect-facts.t
 import { CONNECTOR_FACTS_PAGE_LIMIT } from '../connectors/api-source.ts';
 import type { GoogleSourceConfig } from '../google/types.ts';
 import { isTrustTier, minTrust } from '../trust/tier.ts';
+import { CONNECTOR_AUTHOR_PREFIX } from './content-author-schema.ts';
+import { carryOwnerTranscriptFence } from '../published-works/transcript-fence.ts';
 
 interface ConnectorLease { handle: DbLockHandle; signal: AbortSignal; }
 type ConnectorIntentKind = 'connector_v2_import' | 'connector_v2_delete' | 'connector_v2_checkpoint' | 'connector_v2_google_receipts';
@@ -86,14 +89,33 @@ const SOURCE_SQL = 'SELECT incarnation,archived,local_path,config FROM sources W
  * nine times each; far from the database that was most of an item's cost. Admission and publication re-check them under
  * their locks.
  */
-const CALL_STABLE_READS = new Set([LEASE_SQL, SOURCE_SQL, WORKTREE_BINDING_SQL, LOCAL_WRITER_SQL, MIRROR_READ_ONLY_SQL, SLUG_ROOT_MODE_SQL]
+const CALL_STABLE_READS = new Set([LEASE_SQL, SOURCE_SQL, MIRROR_READ_ONLY_SQL, SLUG_ROOT_MODE_SQL]
   .map(sql => sql.replace(/\s+/g, ' ').trim()));
 const FORGET_CALL_READS = Symbol('forgetCallReads');
-/** `engine` for one connector call: each read in CALL_STABLE_READS is sent once for the call; every other statement goes through. */
+/**
+ * `engine` for one connector call: each read in CALL_STABLE_READS is sent once for the call, and so are the owner binding
+ * and the unlocked writer row, now typed members (`getWorktreeBinding`, `readLocalWriterRow`); every other statement
+ * goes through. A caller gets its own copy of each row.
+ */
 function callReads(engine: BrainEngine): BrainEngine {
   const reads = new Map<string, Promise<Record<string, unknown>[]>>();
+  const typed = new Map<string, Promise<unknown>>();
+  const once = <T>(id: string, read: () => Promise<T>): Promise<T> => {
+    let value = typed.get(id) as Promise<T> | undefined;
+    if (!value) { value = read(); typed.set(id, value); value.catch(() => typed.delete(id)); }
+    return value;
+  };
   return registerEngineView(new Proxy(engine, { get(target, key) {
-    if (key === FORGET_CALL_READS) return () => reads.clear();
+    if (key === FORGET_CALL_READS) return () => { reads.clear(); typed.clear(); };
+    if (key === 'readLocalWriterRow') {
+      const shared = sharedWriterRow(target, typed, once);
+      return (id: string, opts?: { lock?: boolean }) => shared(id, opts).then(row => row && structuredClone(row));
+    }
+    // The mirror read-only check reads the source row through the typed member; once per call, as its raw read was (CALL_STABLE_READS).
+    if (key === 'readSourceState') return (sourceId: string, opts?: { lock?: 'share' }) => opts?.lock === 'share' ? target.readSourceState(sourceId, opts)
+      : once(JSON.stringify(['readSourceState', sourceId]), () => target.readSourceState(sourceId)).then(row => row && structuredClone(row));
+    if (key === 'getWorktreeBinding') return (sourceId: string, hostId: string | null) =>
+      once(JSON.stringify(['getWorktreeBinding', sourceId, hostId]), () => target.getWorktreeBinding(sourceId, hostId)).then(row => row && structuredClone(row));
     if (key === 'executeRaw') return (sql: string, params?: unknown[], opts?: { signal?: AbortSignal }) => {
       const text = sql.replace(/\s+/g, ' ').trim();
       const stable = CALL_STABLE_READS.has(text) && !opts?.signal;
@@ -256,7 +278,7 @@ function connectorBindingRoot(engine: object, sourceId: string, source: Connecto
 
 /**
  * Fix wave 4: a page intent binds to the connector cursor, not to its item
- * holds or the checkpoint generation. A holds-only publication (the abort
+ * holds, the GitHub sweep ledger (#10578) or the checkpoint generation. A holds-only publication (the abort
  * path, a partial run) therefore neither invalidates accepted page writes nor
  * changes their request identity, so an ordinary rerun still replays the same
  * receipt. Checkpoint intents keep the full checkpoint.
@@ -270,7 +292,7 @@ function cursorOnly(checkpoint: unknown): unknown[] {
   return (Array.isArray(checkpoint) ? checkpoint : []).map(entry => {
     const state = (entry as { state?: unknown } | null)?.state ?? null;
     if (!state || typeof state !== 'object') return { state };
-    const { item_holds: _holds, ...cursor } = state as Record<string, unknown>;
+    const { item_holds: _holds, sweep_progress: _progress, ...cursor } = state as Record<string, unknown>;
     return { state: cursor };
   });
 }
@@ -430,11 +452,16 @@ export async function withConnectorSync<T>(engine: BrainEngine, sourceId: string
 
 interface PendingWrite { entry: ConnectorPendingEntry; row: WriteRequest; bytes: number; counted?: 'created' | 'updated' | 'deleted' }
 
-/** A connector sweep that ended with accepted writes pending, or stopped on its wait budget, reports `partial` / `writer_pending`. */
+/**
+ * A connector sweep that ended with accepted writes pending, or stopped on its wait budget, reports `partial` / `writer_pending`.
+ * A `stopped_on` it carries stays while its writes are only pending (doctor reads that run as neither landing pages nor
+ * breaking a usage-limit chain, GST-3452) and goes when a write failed terminally, so that run reads as the failure it is.
+ */
 export function pendingConnectorResult(result: SyncResult | null, session: ManagedConnectorSync): SyncResult {
-  const base: SyncResult = result ?? { status: 'partial', fromCommit: null, toCommit: '', added: session.counts.created, modified: session.counts.updated,
-    deleted: session.counts.deleted, renamed: 0, chunksCreated: 0, embedded: 0, pagesAffected: [] };
-  return { ...base, status: 'partial', reason: session.stoppedAtDeadline ? 'timeout' : 'writer_pending' };
+  const { stopped_on, ...base }: SyncResult = result ?? { status: 'partial', fromCommit: null, toCommit: '', added: session.counts.created,
+    modified: session.counts.updated, deleted: session.counts.deleted, renamed: 0, chunksCreated: 0, embedded: 0, pagesAffected: [] };
+  return { ...base, ...(stopped_on && session.failedWriteCount === 0 ? { stopped_on } : {}), status: 'partial',
+    reason: session.stoppedAtDeadline ? 'timeout' : 'writer_pending' };
 }
 
 export class ManagedConnectorSync {
@@ -455,13 +482,13 @@ export class ManagedConnectorSync {
   private waitCharged = 0;
   private outstandingCap = 90;
   private intentByteCap = 16 * 1024 ** 2;
-  private lastSaveCommitted = false;
+  private lastSaveCommitted = false; private lastSaveFresh = false;
   /** #9681: stamped on the cursor entries this run saves and on its page writes. */
   private readonly runId = randomUUID();
   /** #9681: cursor saves not yet published, oldest first, each with the page receipts that must commit before it may. */
   private staged: Array<{ state: unknown; fresh: boolean; newestContentAt?: string; receipts: string[] }> = [];
   /** #9681: the one staged cursor save admitted and not yet seen to commit. */
-  private inflight: { row: WriteRequest; next: unknown[]; entry: ConnectorPendingEntry } | null = null;
+  private inflight: { row: WriteRequest; next: unknown[]; entry: ConnectorPendingEntry; fresh?: boolean } | null = null;
   /** Page receipts of this run that ended without committing; a staged save that lists one never publishes. */
   private failedIds = new Set<string>();
   private stopped = false;
@@ -477,6 +504,8 @@ export class ManagedConnectorSync {
   private lastFailedItem: { slug: string; requestId: string } | null = null;
   /** True when this run ended with accepted writes pending, so its checkpoint did not advance. */
   deferred = false;
+  /** Admitted writes of this run that failed terminally (not purge refusals). */
+  get failedWriteCount(): number { return this.failedPending.length; }
   /** #9968: the caller's deadline stopped this sweep; the run ended partial with its state recorded. */
   stoppedAtDeadline = false;
   /** #9968: the caller's deadline (epoch ms); waiting on a retained publication never runs past it. */
@@ -722,15 +751,18 @@ export class ManagedConnectorSync {
       AND NOT (id=ANY($2::uuid[]) AND state='running') ORDER BY sequence LIMIT 1`, [worktreeId, own]);
     return row;
   }
+  async applyAccountlessReset(): Promise<void> { if (this.resetRequested) await this.resetCheckpoint(); }
   state<T>(empty: T): T {
     if (this.resetRequested) throw opError('storage_error', 'A requested checkpoint reset runs after the connector account check, before the checkpoint is read.',
-      `The ${this.connector} connector read its checkpoint before the account check that applies the reset, so nothing was reset or synced for ${this.sourceId}. `
-        + 'This is a defect in gbrain, not a caller mistake: report it to the user along with the output of gbrain doctor --json.',
+      `The ${this.connector} connector read its checkpoint before the account check that applies the reset, so nothing was reset or synced for ${this.sourceId}. This is a defect in gbrain, not a caller mistake: report it to the user along with the output of gbrain doctor --json.`,
       { fix: { argv: ['gbrain', 'doctor', '--json'], consent: [], actor: 'agent', why: 'Doctor output identifies the installed version and brain state for the bug report.', requires_exclusive: false } });
     return structuredClone((this.checkpoint[0] as { state?: T } | undefined)?.state ?? empty);
   }
   async page(slug: string) {
     slug = slugifyPath(`${slug}.md`);
+    // An owner check reads the page this run's own outstanding write leaves, not the one before it: a contact whose
+    // write outlived its item wait still owns its path when a second contact resolves to the same one (#10450).
+    await this.awaitPagePending(slug);
     const reads = callReads(this.engine);
     await this.recover(slug, reads);
     const snapshot = await materializedSnapshot(this.engine, await this.engine.readPageSnapshot(slug, { sourceId: this.sourceId }));
@@ -773,7 +805,7 @@ export class ManagedConnectorSync {
     await this.drainPending();
     // A targeted refresh must not move the cursor past a carried failure it did not revisit.
     const blocked = this.targeted && this.unreachedCarried().some(entry => entry.itemRef !== CHECKPOINT_SLUG);
-    this.lastSaveCommitted = false;
+    this.lastSaveCommitted = this.lastSaveFresh = false;
     if (this.failedPending.length || blocked) this.deferred = true;
     else this.staged.push({ state: structuredClone(state), fresh, ...(newestContentAt ? { newestContentAt } : {}), receipts: [...new Set([...this.receipts, ...this.pendingRows.keys()])] });
     await this.publishStaged();
@@ -796,7 +828,7 @@ export class ManagedConnectorSync {
     // A cursor resumed from an alias key is always saved once, so it moves to the stable key.
     if (digest(this.checkpoint) === digest(this.checkpointRow) && this.checkpoint.length && digest((this.checkpoint[0] as { state?: unknown }).state ?? null) === digest(stage.state ?? null)) {
       if (fresh) await this.stampFreshness(newestContentAt);
-      this.lastSaveCommitted = newest;
+      this.lastSaveCommitted = newest; this.lastSaveFresh = newest && stage.fresh;
       return;
     }
     const next = [{ generation: Number((this.checkpoint[0] as { generation?: number } | undefined)?.generation ?? 0) + 1, state: stage.state, run: this.runId }];
@@ -804,7 +836,7 @@ export class ManagedConnectorSync {
       { checkpointAfter: next, receipts: stage.receipts, fresh, ...(newestContentAt ? { newestContentAt } : {}) }, true);
     if (done.pending) { this.deferred = true; return; }
     this.checkpoint = this.checkpointRow = savedCursor(done.row!, next);
-    this.lastSaveCommitted = newest;
+    this.lastSaveCommitted = newest; this.lastSaveFresh = newest && stage.fresh;
   }
   /** #9681: whether no cursor publication of this run is still in flight; a committed one becomes the cursor, a failed one ends the run. */
   private async settleInflight(): Promise<boolean> {
@@ -812,11 +844,11 @@ export class ManagedConnectorSync {
     let row = await getWriteRequestById(this.engine, this.inflight.row.id) ?? this.inflight.row;
     if (!isTerminal(row) && this.remainingWait() > 0) row = await this.budgetedWait(row);
     if (!isTerminal(row)) { this.inflight.row = row; return false; }
-    const { next } = this.inflight;
+    const { next, fresh } = this.inflight;
     this.inflight = null;
     writeResponse(row);
     this.checkpoint = this.checkpointRow = next;
-    this.lastSaveCommitted = !this.staged.length && !this.failedPending.length;
+    this.lastSaveCommitted = !this.staged.length && !this.failedPending.length; this.lastSaveFresh = this.lastSaveCommitted && Boolean(fresh);
     return true;
   }
   /** Carried pending entries this run has not re-submitted, by request identity or by item. */
@@ -837,15 +869,15 @@ export class ManagedConnectorSync {
   private remainingWait(): number {
     return Math.max(0, connectorWaitBudget.ms - WAIT_RESERVE_MS - this.waitCharged);
   }
-  private async budgetedWait(row: WriteRequest, cap = ITEM_WAIT_MS): Promise<WriteRequest> {
-    if (isTerminal(row)) return row;
+  private async budgetedWait(row: WriteRequest, cap = ITEM_WAIT_MS, signal?: AbortSignal, chargeDeferred = true): Promise<WriteRequest> {
+    if (isTerminal(row) || signal?.aborted) return row;
     const remaining = this.remainingWait();
     const waitMs = remaining > 0 ? Math.min(cap, remaining + COMMIT_GRACE_MS) : 0;
     const started = performance.now();
-    const done = await waitForWrite(this.engine, row, loadConfig() ?? { engine: this.engine.kind }, waitMs);
+    const done = await waitForWrite(this.engine, row, loadConfig() ?? { engine: this.engine.kind }, waitMs, signal);
     const elapsed = performance.now() - started;
     // A write that commits inside the grace is free; a wait that ends without progress spends its whole allowance.
-    this.waitCharged += isTerminal(done) ? Math.max(0, elapsed - COMMIT_GRACE_MS) : Math.max(elapsed, waitMs);
+    this.waitCharged += isTerminal(done) || signal?.aborted || (!chargeDeferred && done.state === 'deferred') ? Math.max(0, elapsed - COMMIT_GRACE_MS) : Math.max(elapsed, waitMs);
     return done;
   }
   /** Re-read outstanding receipts: committed ones drop out, failed ones join the pending set for the next run. */
@@ -855,7 +887,7 @@ export class ManagedConnectorSync {
     const found = new Map(rows.map(row => [row.id, row]));
     for (const [id, pending] of this.pendingRows) {
       const row = found.get(id);
-      if (!row || row.state === 'committed') { this.pendingRows.delete(id); continue; }
+      if (!row || row.state === 'committed') { if (row?.state === 'committed' && row.outcome?.noop !== true && pending.counted !== 'deleted') recordF6SyncCommitted(row.slug, { pageId: row.page_id ?? null, revision: typeof row.outcome?.revision === 'string' && row.outcome.revision ? row.outcome.revision : null }); this.pendingRows.delete(id); continue; }
       if (isTerminal(row)) {
         this.pendingRows.delete(id);
         if (!purgedRefusal(row)) { this.failedPending.push(pending.entry); this.failedIds.add(id); }
@@ -868,15 +900,16 @@ export class ManagedConnectorSync {
       pending.row = row;
     }
   }
-  /** Waits, within the run's budget, for every outstanding receipt. */
-  async drainPending(): Promise<void> {
+  /** Waits, within the run's budget, for outstanding receipts (all, or those matching `opts.slugs`). */
+  async drainPending(opts?: { slugs?: ReadonlySet<string>; signal?: AbortSignal }): Promise<void> {
+    const seen = new Set<string>(), match = (p: { entry: ConnectorPendingEntry }) => !opts?.slugs || opts.slugs.has(p.entry.itemRef);
+    if (![...this.pendingRows.values()].some(match) || opts?.signal?.aborted) return;
     await this.refreshPending();
-    while (this.pendingRows.size && this.remainingWait() > 0) {
-      const [oldest] = this.pendingRows.values();
-      await this.budgetedWait(oldest.row, this.remainingWait() + COMMIT_GRACE_MS);
-      await this.refreshPending();
+    for (let p: { row: WriteRequest } | undefined; (p = [...this.pendingRows.values()].find(x => match(x) && !seen.has(x.row.id) && x.row.state !== 'deferred')) && !opts?.signal?.aborted && this.remainingWait() > 0;) {
+      seen.add(p.row.id); await this.budgetedWait(p.row, opts?.slugs ? ITEM_WAIT_MS : this.remainingWait() + COMMIT_GRACE_MS, opts?.signal, false); await this.refreshPending();
     }
   }
+  pendingSlugs(): Set<string> { return new Set([...[...this.pendingRows.values()].map(p => p.entry.itemRef), ...this.failedPending.map(f => f.itemRef)]); }
   /**
    * One page never has two writes in flight from one sweep: a later write
    * would be prepared against the revision the earlier one replaces. Waits
@@ -936,7 +969,7 @@ export class ManagedConnectorSync {
     // Only a complete --full sweep (which also reconciles deletions) proves that a failed item it never reached
     // was deleted upstream. Delta and targeted runs keep every unreached carried entry for its automatic retry.
     const unreached = this.unreachedCarried();
-    const dropUnreached = complete && this.fullSweep && !this.targeted;
+    const dropUnreached = complete && this.lastSaveFresh && this.fullSweep && !this.targeted;
     const unresolved = dropUnreached ? [] : unreached;
     if (dropUnreached) this.counts.dropped_upstream += unreached.filter(entry => entry.itemRef !== CHECKPOINT_SLUG).length;
     const released = await this.releasableHeldEntries([...unresolved, ...this.failedPending]).catch(() => new Set<string>());
@@ -1028,11 +1061,10 @@ export class ManagedConnectorSync {
    * loop recovery state) and is published with the holds.
    */
   async publishHolds(empty: Record<string, unknown>, holds: unknown, extra: Record<string, unknown> = {}): Promise<boolean> {
-    if (this.resetRequested || this.stopped) return false;
+    this.lastSaveCommitted = this.lastSaveFresh = false; if (this.resetRequested || this.stopped) return false;
     // #9681: holds build on the committed cursor, so the staged saves publish first; a cursor save in flight holds them for the next run.
-    try { await this.publishStaged(); } catch { return false; }
+    try { await this.publishStaged(); } catch { return false; } finally { this.lastSaveCommitted = this.lastSaveFresh = false; this.staged = []; if (this.inflight) this.inflight.fresh = false; }
     if (this.inflight) return false;
-    this.staged = [];
     const committed = (this.checkpoint[0] as { state?: Record<string, unknown> | null } | undefined)?.state ?? null;
     const state = { ...empty, ...(committed ?? {}), ...extra, item_holds: holds };
     if (digest({ ...(committed ?? {}), item_holds: committed?.item_holds ?? { version: 1, items: {} } }) === digest({ ...(committed ?? {}), ...extra, item_holds: holds })) return true;
@@ -1083,7 +1115,9 @@ export class ManagedConnectorSync {
         if (this.binding || prepared.noop !== true) return false;
       } else {
         const databaseOnly = !this.binding || !prepared.file && await strictPrivateImport(reads, this.sourceId, intent.content ?? '', sourcePath ?? `${slug}.md`, snapshot);
-        const verdict = await inspectUnchanged(reads, { prepared, snapshot, sourcePath, databaseOnly });
+        // #10559: like working-tree sync (#5751), a pending contextual-mode stamp is waived: a no-op publication never
+        // stamps it, so admitting it wrote a receipt for the same unchanged page on every sweep that re-fetched it.
+        const verdict = await inspectUnchanged(reads, { prepared, snapshot, sourcePath, databaseOnly, waive: ['contextual_mode'] });
         if (verdict.admitReason) return false;
       }
       await prepared.validate?.(reads);
@@ -1251,7 +1285,7 @@ export class ManagedConnectorSync {
         const entry = { itemRef: CHECKPOINT_SLUG, requestId: row.request_id, baseRequestId, admittedAt: new Date(row.created_at).toISOString() };
         // #9681: only this run's own save stays in flight; a replayed save another run admitted stops the sweep as before.
         const saved = savedCursor(row, extra.checkpointAfter!);
-        if (inflight && (saved[0] as { run?: unknown } | undefined)?.run === this.runId) { this.inflight = { row, next: saved, entry }; return { row, pending: true, created: false }; }
+        if (inflight && (saved[0] as { run?: unknown } | undefined)?.run === this.runId) { this.inflight = { row, next: saved, entry, fresh: extra.fresh }; return { row, pending: true, created: false }; }
         this.pendingCheckpoint = entry;
         this.stopped = true;
         throw new ConnectorWaitBudgetStop(row);
@@ -1265,7 +1299,9 @@ export class ManagedConnectorSync {
       writeResponse(row);
       this.receipts.push(row.id);
       if (row.outcome?.noop !== true) {
-        if (kind === 'connector_v2_delete') this.counts.deleted++; else if (row.outcome?.status === 'created') this.counts.created++; else this.counts.updated++;
+        if (kind === 'connector_v2_delete') this.counts.deleted++;
+        else { if (row.outcome?.status === 'created') this.counts.created++; else this.counts.updated++;
+          recordF6SyncCommitted(slug, { pageId: row.page_id ?? null, revision: typeof row.outcome?.revision === 'string' && row.outcome.revision ? row.outcome.revision : null }); }
       }
       return { row, pending: false, created: row.outcome?.status === 'created' };
     }
@@ -1380,13 +1416,13 @@ export async function prepareConnectorMutation(engine: BrainEngine, row: WriteRe
   if (hold) throw connectorFenceRefusal(row.source_id, row.slug, hold);
   const fenced = storedFence && hasFence(snapshot!.page.compiled_truth)
     ? preserveCanonicalFences(snapshot!.page, parsed.compiled_truth) : parsed.compiled_truth;
-  const content = (carried.materialized || fenced !== parsed.compiled_truth) && snapshot
+  const content = carryOwnerTranscriptFence(p.connector === 'published-works' ? (snapshot?.page ?? null) : null, (carried.materialized || fenced !== parsed.compiled_truth) && snapshot
     ? serializePageToMarkdown({ ...snapshot.page, ...parsed, compiled_truth: fenced, timeline: carried.timeline, type: parsed.typeExplicit ? parsed.type : snapshot.page.type }, parsed.tags)
-    : p.content;
+    : p.content, p.sourcePath);
   let prepared: PreparedContentImport | undefined;
   const tier = 'external_untrusted';
   const result = await importFromContent(engine, row.slug, content, { sourceId: row.source_id, sourcePath: p.sourcePath,
-    filename: basename(p.sourcePath).replace(/\.mdx?$/i, ''), noEmbed: true, allowEmptyOverwrite: true, activePack,
+    filename: basename(p.sourcePath).replace(/\.mdx?$/i, ''), noEmbed: true, allowEmptyOverwrite: true, activePack, content_author: `${CONNECTOR_AUTHOR_PREFIX}${p.connector}`,
     // #5575 A3: connector free text (mail bodies, invite descriptions, issue text) is external and gated.
     writeGate: { tier, origin: { channel: `connector:${p.connector}`, connector: String(p.connector), source_uri: p.sourcePath }, requestId: row.id },
     prepareFrontmatter: page => {
@@ -1408,6 +1444,9 @@ export async function prepareConnectorMutation(engine: BrainEngine, row: WriteRe
     : await prepareFactsBackstop(engine, row, ready.parsedPage, snapshot).catch((): FactsBackstopStatus => ({ skipped: 'backstop_error' }));
   const tags = [...new Set([...(snapshot?.tags ?? []), ...ready.parsedPage.tags])].sort();
   const page: Page = { ...(snapshot?.page ?? { id: 0, slug: row.slug, source_id: row.source_id, created_at: new Date(row.created_at), updated_at: new Date(row.created_at) }), ...ready.parsedPage };
+  // #10629: a no-op never rewrites the file, so its target keeps the stored marker (or its absence, on a page imported
+  // before #9676), not the one this import stamped; otherwise the no-op check admits it as canonical_file_differs every sweep.
+  if (ready.noop && snapshot) page.frontmatter = suppliedTrustMarkerView(page.frontmatter, snapshot.page.frontmatter.trust_tier);
   const strictPrivate = await strictPrivateFile(engine, row, p.content, p.sourcePath, snapshot);
   const target = strictPrivate ? strictPrivate.file
     : await connectorFileTarget(engine, row, snapshot, serializePageToMarkdown(page, tags), p.sourcePath, p.canonicalRoot);

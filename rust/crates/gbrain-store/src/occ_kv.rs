@@ -138,16 +138,11 @@ fn apply(op: &Op, base: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
 }
 
 /// The base the optimistic layer runs on: a `Kv` whose snapshots can be sent to another thread
-/// and report the commit sequence they see. Only the pipeline thread writes to it.
-pub(crate) trait OccBase: Kv + 'static {
-    fn versioned_snapshot(&self) -> Result<(Box<dyn KvRead + Send>, u64)>;
-}
+/// and report the commit sequence they see (`Kv::versioned_snapshot`). Only the pipeline thread
+/// writes to it.
+pub(crate) trait OccBase: Kv + 'static {}
 
-impl OccBase for RedbKv {
-    fn versioned_snapshot(&self) -> Result<(Box<dyn KvRead + Send>, u64)> {
-        self.snapshot_with_version()
-    }
-}
+impl OccBase for RedbKv {}
 
 /// Counts of what the layer did since open (for benchmarks and tests).
 #[derive(Debug, Default)]
@@ -727,6 +722,10 @@ impl Kv for OccKv {
         Ok(self.shared.base.versioned_snapshot()?.0)
     }
 
+    fn versioned_snapshot(&self) -> Result<(Box<dyn KvRead + Send>, u64)> {
+        self.shared.base.versioned_snapshot()
+    }
+
     fn begin_write(&self) -> Result<Box<dyn KvWrite>> {
         self.begin(None)
     }
@@ -910,6 +909,16 @@ impl KvRead for OccTxn {
         }
         Ok(())
     }
+
+    fn holds_entries(&self) -> Result<bool> {
+        // Our own writes that leave a value, else every key of the record file (`redb_kv`). The read covers every key
+        // the store writes, so a commit that writes one conflicts with this transaction.
+        if self.writes.values().any(|op| !matches!(op, Op::Delete)) {
+            return Ok(true);
+        }
+        self.record(vec![1], vec![0xFF; 64]);
+        self.snap.holds_entries()
+    }
 }
 
 impl KvWrite for OccTxn {
@@ -927,7 +936,13 @@ impl KvWrite for OccTxn {
 
     fn allocate(&mut self, key: &[u8], count: u64) -> Result<u64> {
         reject_reserved(key)?;
-        let first = {
+        // A raise this transaction already staged is a floor for its own next id: the shared
+        // allocator does not see staged writes, so the start is the larger of the two.
+        let floor = match self.writes.get(key) {
+            Some(Op::Max(m)) => *m,
+            _ => 0,
+        };
+        let (first, end) = {
             let mut sequences = self
                 .shared
                 .sequences
@@ -941,11 +956,18 @@ impl KvWrite for OccTxn {
                     let latest = self.shared.base.versioned_snapshot()?.0;
                     decode_u64_be(latest.get(key)?.as_deref())?.unwrap_or(1)
                 }
-            };
-            sequences.insert(key.to_vec(), next + count);
-            next
+            }
+            .max(floor);
+            // A sequence at the largest id refuses, as Postgres's nextval does, instead of wrapping.
+            let end = next.checked_add(count).ok_or_else(|| {
+                StoreError::new(
+                    crate::error::INVALID_STATE,
+                    "an id sequence reached its largest value",
+                )
+            })?;
+            sequences.insert(key.to_vec(), end);
+            (next, end)
         };
-        let end = first + count;
         let op = match self.writes.get(key) {
             Some(Op::Max(m)) => Op::Max((*m).max(end)),
             Some(Op::Put(_) | Op::Delete | Op::Add(_)) => {

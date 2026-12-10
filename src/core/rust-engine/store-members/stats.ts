@@ -24,7 +24,7 @@ import { loadTimelineGradedPredicate } from '../../timeline-grading.ts';
 import { withDates } from '../store-codec.ts';
 import type { StoreBrain } from '../store.ts';
 import { refuseMember, requireTextColumn, storeCall, takeOptions, type StoreMember } from './common.ts';
-import { storePagePolicy } from './private-provenance.ts';
+import { refuseUnmodelledLineage, storePagePolicy } from './private-provenance.ts';
 import { getConfig, listConfigKeys } from './config.ts';
 import { countStalePagesForExtraction } from './extraction.ts';
 import { listAllSources } from './sources.ts';
@@ -186,8 +186,10 @@ export const getIngestLog: StoreMember<[opts?: { limit?: number; sourceIds?: str
 };
 
 export const listEnrichCandidates: StoreMember<[opts: EnrichCandidatesOpts], EnrichCandidate[]> = async (brain, opts) => {
+  // The store has no owner-contact ranking yet; refusing beats a silent inbound-links answer.
+  if (opts?.order === 'owner-contact') refuseMember('listEnrichCandidates', 'order owner-contact');
   const o = takeOptions('listEnrichCandidates', opts,
-    ['types', 'thinThreshold', 'order', 'limit', 'reenrichAfterMs', 'sourceId', 'sourceIds']);
+    ['types', 'thinThreshold', 'order', 'limit', 'reenrichAfterMs', 'sourceId', 'sourceIds'], ['ownerSlug', 'ownerSourceId']);
   const types = o.types as string[] | undefined;
   if (!types || types.length === 0) return [];
   const limit = Math.max(1, Math.min((o.limit as number | undefined) ?? 50, 5000));
@@ -223,6 +225,7 @@ export const findAnomalies: StoreMember<[opts: AnomaliesOpts], AnomalyResult[]> 
   const o = takeOptions('findAnomalies', opts, ['sourceId', 'sourceIds', 'since', 'lookback_days', 'sigma', 'excludePrivate'],
     ['minTrust', 'suppressFlagged', 'requireSafeChunks']);
   const excludePrivate = storePagePolicy('findAnomalies', o.excludePrivate);
+  await refuseUnmodelledLineage(brain, 'findAnomalies', excludePrivate);
   const sigma = (o.sigma as number | undefined) ?? 3.0;
   const lookbackDays = Math.max(1, (o.lookback_days as number | undefined) ?? 30);
   const sinceIso = (o.since as string | undefined) ?? new Date().toISOString().slice(0, 10);

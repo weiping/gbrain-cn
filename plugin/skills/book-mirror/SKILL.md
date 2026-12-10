@@ -16,7 +16,7 @@ mutating: true
 writes_pages: true
 writes_to:
   - media/books/
-when_to_use: "Use when the user asks: \"personalized version of this book\", \"mirror this book\", \"two-column book analysis\", \"apply this book to my life\", \"how does this book apply to me\"."
+when_to_use: "Use when the user asks: \"personalized version of this book\", \"personalized version\", \"mirror this book\", \"two-column book\", \"two-column book analysis\"."
 ---
 
 # book-mirror — Personalized Chapter-by-Chapter Book Analysis
@@ -418,8 +418,7 @@ gbrain book-mirror \
   --context-file "$CONTEXT" \
   --slug "$SLUG" \
   --title "Book Title Goes Here" \
-  --author "Author Name" \
-  --model claude-opus-4-7
+  --author "Author Name"
 ```
 
 The CLI:
@@ -449,8 +448,8 @@ command retries those other failures.
 
 ### Model: Opus by default
 
-The default model is `claude-opus-4-7`. Sonnet works (use `--model
-claude-sonnet-4-6`) but the mirror quality drops noticeably — the
+The default model is `claude-opus-5-5`. Sonnet works (`--model claude-sonnet-5-5`)
+but mirror quality drops noticeably — the
 texture that makes the analysis feel like it was written by someone who
 knows the reader needs Opus-grade reasoning.
 

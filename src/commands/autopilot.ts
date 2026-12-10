@@ -51,6 +51,7 @@ import {
   SWAPPED_REASON,
 } from '../core/self-upgrade.ts';
 import { prepareSwapReceipt, settleAutopilotSwap } from '../core/self-upgrade-swap.ts';
+import { installAddonWithInstalledBinary } from './rust-addon-upgrade.ts';
 import { logSelfUpgrade } from '../core/audit/self-upgrade-audit.ts';
 import { readHostBun } from '../core/bun-floor.ts';
 import { detectInstallMethod, readInstallTargetFloor } from './upgrade.ts';
@@ -398,19 +399,18 @@ export async function computeAutopilotIdle(engine: BrainEngine, engineType: stri
 }
 
 export function guardAutopilotEngine(engine: BrainEngine, state: OwnerProcessingState): BrainEngine {
-  const refuse = (): never => {
-    throw new Error('Autopilot processing is configuration-blocked; repair and restart the owner.');
-  };
+  const refuse = (): never => { throw new Error('Autopilot processing is configuration-blocked; repair and restart the owner.'); };
   return new Proxy(engine, {
     get(target, property) {
       const value = Reflect.get(target, property);
       if (typeof value !== 'function') return value;
       return (...args: unknown[]) => {
         if (property !== 'disconnect' && state.blocked) refuse();
-        if (property === 'transaction' || property === 'transactionDirect') {
+        if (property === 'transaction' || property === 'transactionDirect' || property === 'admitJob') {
           const fn = args[0] as (tx: BrainEngine) => Promise<unknown>;
-          return Reflect.apply(value, target, [async (tx: BrainEngine) => {
-            const result = await fn(guardAutopilotEngine(tx, state));
+          const transaction = property === 'admitJob' ? target.transaction : value;
+          return Reflect.apply(transaction, target, [async (tx: BrainEngine) => {
+            const result = property === 'admitJob' ? await tx.admitJob(...args as Parameters<BrainEngine['admitJob']>) : await fn(guardAutopilotEngine(tx, state));
             if (state.blocked) refuse();
             return result;
           }]);
@@ -513,6 +513,7 @@ export async function attemptAutopilotSelfUpgrade(
     }
     const swap = settleAutopilotSwap(VERSION, latestVersion, swapError, receiptPath);
     if (!swap.relaunch) return;
+    installAddonWithInstalledBinary({ ...process.env, GBRAIN_SKIP_STARTUP_HOOKS: '1' }); // relaunch runs no post-upgrade; outside the swap's deadline
 
     if (!mayContinue()) return;
     // Swap done + smoke-verified by `upgrade --swap-only`. Exit cleanly so the

@@ -82,8 +82,8 @@ export function pageGateTrust(row: Pick<WriteRequest, 'operation' | 'intent'>, t
 }
 
 export async function storedPageTier(engine: BrainEngine, sourceId: string, slug: string): Promise<TrustTier | null> {
-  const [row] = await engine.executeRaw<{ trust_tier: string }>('SELECT trust_tier FROM pages WHERE source_id = $1 AND slug = $2', [sourceId, slug]);
-  return row ? storedTrustTier(row.trust_tier) : null;
+  const stored = await engine.readStoredPageTier(sourceId, slug);
+  return stored === null ? null : storedTrustTier(stored);
 }
 
 /**
@@ -104,6 +104,17 @@ export function stampPageTrustMarker(row: Pick<WriteRequest, 'operation' | 'inte
   const tier = minTrust(trust.tier, ...prior);
   const stamped = stampTrustMarker(frontmatter, tier);
   if (stamped !== frontmatter) frontmatter.trust_tier = stamped.trust_tier;
+}
+
+/**
+ * #10286: the frontmatter of the holding page a fence write creates (`memory/unattributed`). A fence edit keeps a page's
+ * tier and marker, but a page it creates has neither, so it starts with the writer's marker, as a content write stamps
+ * it; without one doctor `provenance_stamp_drift` counts the page `marker_missing`.
+ */
+export function newHoldingPageFrontmatter(row: Pick<WriteRequest, 'id' | 'operation' | 'authority' | 'intent'>, cap?: TrustTier): Record<string, unknown> {
+  const page = pageWriteTrust(row, {})?.tier;
+  const tier = page && cap ? minTrust(page, cap) : page ?? cap;
+  return tier ? stampTrustMarker({}, tier) : {};
 }
 
 /** GST-2518: the privacy flag keys (visibility and its aliases) and the readers key a lower-tier write cannot widen alone. */
@@ -188,14 +199,9 @@ export async function labelGuardTier(engine: BrainEngine, trust: WriteTrust, pag
   const labels = page.frontmatter ?? {};
   let tier: TrustTier | null = null;
   if (labelledPrivate(labels) || normalizeReaders(labels) !== null) {
-    const [guard] = await engine.executeRaw<{ owner_set: string | null; priors: (string | null)[] | null }>(`SELECT
-      (SELECT tier FROM page_label_guards WHERE page_id = $1) AS owner_set,
-      ARRAY(SELECT before_state->>'prior_tier' FROM trust_proposals WHERE target_table = 'pages' AND target_id = $1 AND action = 'lower_page' AND status <> 'accepted'
-        AND id > COALESCE((SELECT max(id) FROM trust_proposals WHERE target_table = 'pages' AND target_id = $1 AND action = 'lower_page' AND status = 'accepted'
-          AND after_state->>'resolution' IS DISTINCT FROM 'labels_applied'), 0)) AS priors`,
-    [Number(page.id)]);
+    const guard = await engine.readLabelGuardTiers(Number(page.id));
     tier = maxTrust(stored === 'unknown' ? minTrust(OWNER_TIER_FLOOR, ...frontmatterTrustCaps(labels)) : stored,
-      ...[guard?.owner_set ?? null, ...(guard?.priors ?? [])].filter(isTrustTier));
+      ...[guard.owner_set, ...guard.priors].filter(isTrustTier));
     if (compareTrust(trust.tier, tier) >= 0) tier = null;
   }
   return tier;
