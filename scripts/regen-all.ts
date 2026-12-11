@@ -106,7 +106,9 @@ function dirtyState(): Map<string, string> {
   return new Map(r.stdout.toString().split('\n').filter(Boolean).map(line => {
     const path = line.slice(3).replace(/^.* -> /, '');
     const file = join(ROOT, path);
-    return [path, existsSync(file) ? String(Bun.hash(readFileSync(file))) : 'deleted'];
+    let hash: string | null = null;
+    try { hash = existsSync(file) ? String(Bun.hash(readFileSync(file))) : 'deleted'; } catch { hash = 'dir'; } // an untracked directory has no content hash of its own
+    return [path, hash];
   }));
 }
 

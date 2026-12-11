@@ -4773,6 +4773,7 @@
           "hooks?: { stop_push_debounce_min?: number | string; } | undefined",
           "integrations?: { memorable?: { enabled?: boolean; }; } | undefined",
           "litellm_api_key?: string | undefined",
+          "magpie_api_key?: string | undefined",
           "mcp?: { instructions?: string; default_surface_claude_code?: \"core\" | \"starter\" | \"full\"; default_surface_codex?: \"core\" | \"starter\" | \"full\"; default_surface_hermes?: \"core\" | \"starter\" | \"full\"; publish_skills?: boolean; publish_advisor?: boolean; skills_dir?: string; strict_params?: \"warn\" | \"reject\"; default_surface_dcr?: \"verbs\" | \"core\" | \"starter\" | \"full\"; advertised_surface?: \"verbs\" | \"core\" | \"starter\" | \"full\"; result_rows?: \"lean\" | \"full\"; allow_session_widen?: boolean | string; } | undefined",
           "mcp_surface?: \"core\" | \"verbs\" | \"starter\" | \"full\" | undefined",
           "memory?: { auto_writeback?: string; auto_writeback_transient_ttl?: string; visibility_posture?: string; } | undefined",
@@ -11508,6 +11509,27 @@
         "statics": []
       },
       {
+        "kind": "class",
+        "members": [
+          "cause?: unknown",
+          "message: string",
+          "name: string",
+          "readonly sqlPreview: string",
+          "readonly timeoutMs: number",
+          "stack?: string | undefined"
+        ],
+        "name": "PGLiteQueryTimeoutError",
+        "signature": [
+          "new (sqlPreview: string, timeoutMs: number) => PGLiteQueryTimeoutError"
+        ],
+        "statics": [
+          "captureStackTrace: { (targetObject: object, constructorOpt?: Function): void; (targetObject: object, constructorOpt?: Function): void; (targetObject: object, constructorOpt?: Function): void; }",
+          "isError: { (error: unknown): error is Error; (value: unknown): value is Error; (value: unknown): value is Error; }",
+          "prepareStackTrace: (err: Error, stackTraces: NodeJS.CallSite[]) => any",
+          "stackTraceLimit: number"
+        ]
+      },
+      {
         "kind": "type",
         "name": "PgliteInitFailure",
         "signature": [
@@ -11545,6 +11567,13 @@
         "name": "__snapshotMemoStatsForTests",
         "signature": [
           "() => { tarReads: number; memoEntries: number; }"
+        ]
+      },
+      {
+        "kind": "function",
+        "name": "_resetPgliteQueryTimeoutCacheForTests",
+        "signature": [
+          "() => void"
         ]
       },
       {
@@ -11594,6 +11623,13 @@
         "name": "tryLoadSnapshot",
         "signature": [
           "(snapshotPath: string) => Blob | null"
+        ]
+      },
+      {
+        "kind": "function",
+        "name": "wrapPgliteQueryTimeout",
+        "signature": [
+          "<T extends PGlite>(handle: T) => T"
         ]
       }
     ],

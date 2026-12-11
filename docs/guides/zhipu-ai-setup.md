@@ -72,8 +72,9 @@ gbrain embed --all
 ### 基本查询
 
 ```bash
-# 使用 glm-4.7 进行查询
-gbrain query "什么是人工智能？" --model zhipu:glm-4.7
+# 指定查询使用的对话模型（也可在 ~/.gbrain/config.json 里设置 chat_model）
+gbrain config set chat_model zhipu:glm-4.7
+gbrain query "什么是人工智能？"
 ```
 
 ### 重新嵌入

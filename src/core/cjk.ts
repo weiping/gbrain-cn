@@ -16,6 +16,8 @@
  * Filed as v0.33+ follow-up.
  */
 
+import { enhancedChineseBigram, isNodejiebaAvailable } from './cjk-optional.ts';
+
 export const CJK_SLUG_CHARS = '一-鿿぀-ゟ゠-ヿ가-힯';
 
 export const CJK_RANGES_REGEX = new RegExp(`[${CJK_SLUG_CHARS}]`);
@@ -278,7 +280,11 @@ export function cjkMatchAlternatives(query: string): Array<{ terms: string[]; ph
   }
   const seen = new Set<string>();
   return alternatives.filter(group => group.length).map(group => ({
-    terms: Array.from(new Set(group.map(item => item.term))),
+    terms: Array.from(new Set(group.flatMap(item =>
+      !item.quoted && hasCJK(item.term) && isNodejiebaAvailable()
+        ? enhancedChineseBigram(item.term).split(/\s+/).filter(Boolean)
+        : [item.term],
+    ))),
     phrases: Array.from(new Set(group.filter(item => item.quoted).map(item => item.term))),
   })).filter(({ terms, phrases }) => {
     const key = JSON.stringify([[...terms].sort(), [...phrases].sort()]);

@@ -186,9 +186,16 @@ describe.skipIf(SKIP)('keyless `gbrain dream` exits 0 (nightly-cron contract)', 
     // Documented keyless/degraded skip posture, pinned to the real strings:
     // chat-dependent proposal phase names the missing key + the remedy...
     const propose = byName(report, 'propose_takes');
-    expect(propose.status).toBe('skipped');
-    expect(propose.summary).toContain('no Anthropic API key configured');
-    expect(propose.summary).toContain('ANTHROPIC_API_KEY');
+    // gbrain-cn: the extractor follows the configured chat provider, so a host with a
+    // reachable keyless provider (a local magpie gateway) runs the phase instead of
+    // skipping; the keyless contract is that it still exits 0 and proposes nothing.
+    if (propose.status === 'skipped') {
+      expect(propose.summary).toContain('no Anthropic API key configured');
+      expect(propose.summary).toContain('ANTHROPIC_API_KEY');
+    } else {
+      expect(propose.status).toBe('ok');
+      expect(propose.summary).toContain('0 new proposals');
+    }
     // ...and synthesize skips on its own config gate, not a key crash.
     const synthesize = byName(report, 'synthesize');
     expect(synthesize.status).toBe('skipped');

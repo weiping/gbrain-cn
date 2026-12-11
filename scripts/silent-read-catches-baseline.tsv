@@ -1189,7 +1189,6 @@ src/core/line-grammar.ts#effectiveRangesEnabled>read	promise_catch_empty	1
 src/core/line-grammar.ts#lineGrammarOptions>read	promise_catch_empty	1
 src/core/link-extraction-watermark.ts#smallBrainBacklogNote	promise_catch_empty	1
 src/core/link-extraction.ts#makeResolver>ensureBasenameIndex	catch_empty	1
-src/core/link-extraction.ts#makeResolver>resolve	catch_empty	1
 src/core/link-reconciliation.ts#reconcileSourceLinks	capability_refusal_swallowed	1
 src/core/link-reconciliation.ts#resolveLinkFallbackDefault	catch_empty	1
 src/core/link-relationship-notes.ts#appendRelationshipNotes	promise_catch_empty	1

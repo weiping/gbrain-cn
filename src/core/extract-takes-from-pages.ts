@@ -213,19 +213,11 @@ export async function extractTakesFromPages(
     };
   }
 
-  // If a model override is provided (e.g. zhipu:glm-4.7), check availability
-  // for that specific model rather than the gateway's default chat model.
-  // Resolution order: opts.model → GBRAIN_FACTS_EXTRACTION_MODEL env → configured chat_model.
-  // Final fallback uses getChatModel() (#2997) so local-only / OAuth installs
-  // don't die with llm_unavailable on a hardcoded cloud model.
-  const effectiveModel =
-    opts.model ??
-    process.env.GBRAIN_FACTS_EXTRACTION_MODEL ??
-    getChatModel();
-  const checkModel = effectiveModel;
+  // Model resolution: opts.model -> GBRAIN_FACTS_EXTRACTION_MODEL -> chat_model (#2997).
+  const effectiveModel = opts.model ?? process.env.GBRAIN_FACTS_EXTRACTION_MODEL ?? getChatModel();
   const dryRun = opts.dryRun ?? false;
   const listOnly = dryRun && !opts.yes;
-  if (!listOnly && !isAvailable('chat', checkModel)) {
+  if (!listOnly && !isAvailable('chat', effectiveModel)) {
     return {
       pages_scanned: 0,
       claims_extracted: 0,

@@ -58,6 +58,8 @@
         "LLAMA_SERVER_RERANKER_BASE_URL",
         "LMSTUDIO_API_KEY",
         "LMSTUDIO_BASE_URL",
+        "MAGPIE_API_KEY",
+        "MAGPIE_BASE_URL",
         "MINIMAX_API_KEY",
         "MISTRAL_API_KEY",
         "MOONSHOT_API_KEY",

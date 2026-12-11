@@ -37,6 +37,8 @@ export const zhipu: Recipe = {
     'glm-5.1',
     'glm-4.6',
     'glm-4.5',
+    'glm-4-flash',
+    'glm-4.7',
     'embedding-3',
     'embedding-2',
   ],

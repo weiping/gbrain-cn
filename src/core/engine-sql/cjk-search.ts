@@ -40,6 +40,7 @@
 import type { SearchResult } from '../types.ts';
 import { rowToSearchResult } from '../utils.ts';
 import { cjkMatchTerms } from '../cjk.ts';
+import { initNodejieba } from '../cjk-optional.ts';
 import { buildCJKCandidateSql, buildCJKKeywordSql, markKeywordTier, type CjkKeywordCtx, type CjkKeywordVariant } from '../search/cjk-keyword-sql.ts';
 import { scopedRead, type ScopedRead } from './brands.ts';
 import type { SqlExecutor } from './executor.ts';
@@ -181,6 +182,7 @@ export async function searchKeywordCJK(
   ctx: CjkKeywordCtx,
   engine: 'postgres' | 'pglite' = 'postgres',
 ): Promise<SearchResult[]> {
+  await initNodejieba();
   if (!buildCJKKeywordSql(query, ctx)) return [];
   const started = performance.now();
   const orFallback = ctx.opts?.orFallback === true && cjkMatchTerms(query).length > 1;

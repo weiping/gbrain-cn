@@ -21,6 +21,7 @@ import { crossesDelegatedClause, currentPageSlug, edgeTakesVerb, hasSentenceBrea
 import { inSuppressedRange, roleTriggerText, rolePriorSuppressedRanges } from './machine-sections.ts';
 import { statedRelationTypes } from './line-grammar.ts';
 import { isValidSourceId } from './source-id.ts';
+import { rethrowCapabilityRefusal } from './engine-capability-refusal.ts';
 import { parseQualifiedFrontmatterTarget, resolveQualifiedSlug } from './qualified-link-target.ts';
 import { isDatedTimelineLine, parseInlineCitationTimelineEntries, TIMELINE_LINE_RE, TIMELINE_LINE_RE_CN } from './timeline-citations.ts';
 import { isMaterializedMarkerLine } from './timeline-marker.ts';
@@ -502,8 +503,10 @@ export function entityRefPasses(content: string): EntityRef[][] {
     if (!slug) continue;
     if (slug.includes('://')) continue;
     if (slug.endsWith('.md')) slug = slug.slice(0, -3);
-    // v0.41.x: normalize slug to DB format (lowercase + slugify, CJK preserved)
-    slug = slugifyPath(slug);
+    // gbrain-cn: lowercase only here. The resolver tries the slugified spelling too
+    // (both grammars below), and slugifyPath strips combining marks, which would
+    // break the NFC-slug contract for [[zoë]]-style wikilinks.
+    slug = slug.toLowerCase();
     const displayName = (match[3] || slug).trim();
     const dir = slug.split('/')[0];
     refs.push({ name: displayName, slug, dir, sourceId, index: match.index });
@@ -521,8 +524,10 @@ export function entityRefPasses(content: string): EntityRef[][] {
     if (!slug) continue;
     if (slug.includes('://')) continue;
     if (slug.endsWith('.md')) slug = slug.slice(0, -3);
-    // v0.41.x: normalize slug to DB format (lowercase + slugify, CJK preserved)
-    slug = slugifyPath(slug);
+    // gbrain-cn: lowercase only here. The resolver tries the slugified spelling too
+    // (both grammars below), and slugifyPath strips combining marks, which would
+    // break the NFC-slug contract for [[zoë]]-style wikilinks.
+    slug = slug.toLowerCase();
     const displayName = (match[2] || slug).trim();
     const dir = slug.split('/')[0];
     refs.push({ name: displayName, slug, dir, index: match.index });
@@ -886,13 +891,6 @@ export async function extractBodyLinks(slug: string, content: string, pageType: 
   const inWindow = (idx: number) => !opts.window || (idx >= opts.window.start && idx < opts.window.end);
   let pass = 0;
   const candidates = { push: (candidate: LinkCandidate, idx: number) => links.push({ pass, index: idx + shift, candidate }) };
-
-  // gbrain-cn hardening: cap input length to prevent catastrophic regex
-  // backtracking on pathologically large pages (a 200KB+ scraped report
-  // pinned `extract --stale` at 100% CPU for minutes). Links past the cap are
-  // missed on those outliers; normal pages (well under this) are unaffected.
-  const LINK_EXTRACT_MAX_CHARS = 64_000;
-  if (content.length > LINK_EXTRACT_MAX_CHARS) content = content.slice(0, LINK_EXTRACT_MAX_CHARS);
 
   const isAttendancePage = !isRetiredPageFrontmatter(opts.frontmatter) && isAttendanceOriginPage({ type: pageType, slug, frontmatter: opts.frontmatter });
   const attendancePending = new Set<number>();
@@ -1881,18 +1879,12 @@ export function makeResolver(
         // This handles bare wikilinks like [[Claude Code 概述]] whose slug path differs from title.
         // Defensive: some engines/test mocks don't implement executeRaw — skip
         // the step rather than crash.
-        if (!hints.length && typeof engine.executeRaw === 'function') {
-          try {
-            const titleRows = await engine.executeRaw<{ slug: string }>(
-              `SELECT slug FROM pages WHERE LOWER(title) = LOWER($1) LIMIT 1`,
-              [trimmed],
-            );
-            if (titleRows.length > 0) {
-              const found = titleRows[0].slug;
-              cache.set(cacheKey, found);
-              return found;
-            }
-          } catch { /* fall through to the steps below */ }
+        if (!hints.length && typeof engine.findByTitleFuzzy === 'function') {
+          const exactTitle = await engine.findByTitleFuzzy(trimmed, undefined, 1, opts.sourceId);
+          if (exactTitle) {
+            cache.set(cacheKey, exactTitle.slug);
+            return exactTitle.slug;
+          }
         }
         // A renamed page leaves `old -> new` in slug_aliases; links written
         // against the old slug keep resolving to the page that moved.
@@ -1976,7 +1968,9 @@ export function makeResolver(
               return top.slug;
             }
           }
-        } catch { /* search errors are non-fatal; fall through to null */ }
+        } catch (err) { // silent-read-ok: optional keyword lookup; unresolved links remain reported to the caller
+          rethrowCapabilityRefusal(err);
+        }
       }
 
       // Step 5: live-mode ONLY — vector search fallback for Chinese wikilinks.
@@ -1996,7 +1990,9 @@ export function makeResolver(
               return top.slug;
             }
           }
-        } catch { /* embedding errors are non-fatal; fall through to null */ }
+        } catch (err) { // silent-read-ok: optional vector lookup; unresolved links remain reported to the caller
+          rethrowCapabilityRefusal(err);
+        }
       }
 
       // Null = unresolvable. Caller records for the unresolved report.

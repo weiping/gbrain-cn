@@ -1782,7 +1782,6 @@ export const KNOWN_CONFIG_KEYS: readonly string[] = [
   // Takes bootstrap (v0.41.18.0, A12). The onboard remediation's two-gate
   // consent reads this key, and enabling it is the documented path to
   // `gbrain takes extract --from-pages` — same unregistered-key class.
-  'takes.bootstrap_enabled',
   // #5885: `embed --stale` (cycle embed phase, migration drain) also embeds
   // stale takes; `false` turns that off (GBRAIN_EMBED_TAKES=0 overrides).
   'takes.auto_embed',

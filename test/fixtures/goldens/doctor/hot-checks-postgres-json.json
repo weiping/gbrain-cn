@@ -1001,7 +1001,7 @@
             "category": "brain",
             "details": {
               "archived": 0,
-              "as_of": "<ts>+00",
+              "as_of": "<ts>",
               "failed": 0,
               "ocr_required": 0,
               "oldest_age_seconds": "<volatile>",
@@ -7116,7 +7116,7 @@
             "category": "brain",
             "details": {
               "archived": 0,
-              "as_of": "<ts>+00",
+              "as_of": "<ts>",
               "failed": 0,
               "ocr_required": 0,
               "oldest_age_seconds": "<volatile>",

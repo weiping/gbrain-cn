@@ -743,9 +743,7 @@ class GradeTakesPhase extends BaseCyclePhase {
     // into judge_model_id, the evidence signature, and budget metering — on
     // brains with a different chat_model, telemetry priced and recorded a
     // model that never ran.
-    // Fork extension (gbrain-cn): GBRAIN_GRADE_TAKES_MODEL env, if set, pins
-    // the judge model per-phase ahead of the gateway chat model.
-    const judgeModelFull = opts.model ?? process.env.GBRAIN_GRADE_TAKES_MODEL ?? getChatModel();
+    const judgeModelFull = opts.model ?? process.env.GBRAIN_GRADE_TAKES_MODEL ?? getChatModel(); // gbrain-cn: env pins the judge per phase
     // Bare tail for the stored judge_model_id + evidence signature
     // (historical convention). Stock installs are unchanged: getChatModel()
     // defaults to 'anthropic:claude-sonnet-4-6', whose tail equals the old

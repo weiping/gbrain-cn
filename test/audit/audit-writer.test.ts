@@ -271,9 +271,14 @@ describe('createAuditWriter — readRecent()', () => {
       fs.mkdirSync(dir, { recursive: true });
       fs.appendFileSync(previousFile, JSON.stringify({ ts: previousTs, message: 'previous' }) + '\n');
 
-      // Write a current-week event.
+      // Write a current-week event. Place it through the simulated clock like the
+      // previous-week file above: writer.log() names the file from the real clock,
+      // which would make this case pass only during that ISO week.
       const currentTs = new Date(now.getTime() - 1 * 86400000).toISOString();
-      writer.log({ ts: currentTs, message: 'current' });
+      fs.appendFileSync(
+        path.join(dir, writer.computeFilename(now)),
+        JSON.stringify({ ts: currentTs, message: 'current' }) + '\n',
+      );
 
       const recent = writer.readRecent(7, now);
       const messages = recent.map(e => e.message).sort();

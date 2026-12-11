@@ -316,6 +316,10 @@ function createSlimBundlerPlugin(): Bun.BunPlugin {
       '}',
     ].join('\n'),
 
+    'claude-cli-provider-unavailable': [
+      'export class ClaudeCliLanguageModel { constructor() { throw new Error("claude-cli provider is unavailable in the standalone OpenClaw plugin"); } }',
+    ].join('\n'),
+
     'unused-dynamic-stub': [
       'export async function extractionAvailableForEngine() { return false; }',
       'export async function isFactsExtractionEnabled() { return false; }',
@@ -336,6 +340,9 @@ function createSlimBundlerPlugin(): Bun.BunPlugin {
   return {
     name: 'gbrain-openclaw-slim-plugin',
     setup(build) {
+      // The slim Node plugin has no Bun runtime; OpenClaw does not route through gbrain's Claude CLI model.
+      build.onResolve({ filter: /claude-cli-language-model\.ts$/ }, () => ({ path: 'claude-cli-provider-unavailable', namespace: virtualNamespace }));
+
       // 1. Direct Postgres hot-path adapter (replaces monolithic PostgresEngine + PGLite + DDL).
       build.onResolve({ filter: /engine-factory\.ts$/ }, (args) => {
         if (norm(args.importer).endsWith('src/core/context/reflex.ts')) {

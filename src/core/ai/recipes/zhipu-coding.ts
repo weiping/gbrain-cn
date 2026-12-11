@@ -22,6 +22,7 @@ export const zhipuCoding: Recipe = {
   name: 'Zhipu AI Coding 端点 (智谱AI /api/coding/paas/v4)',
   tier: 'openai-compat',
   implementation: 'openai-compatible',
+  unpriced_models: ['glm-4-flash', 'glm-4.6', 'glm-4.7'],
   base_url_default: 'https://open.bigmodel.cn/api/coding/paas/v4',
   auth_env: {
     required: ['ZHIPUAI_API_KEY'],

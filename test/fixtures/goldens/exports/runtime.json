@@ -2765,15 +2765,18 @@
       ],
       "./pglite-engine": [
         "PGLiteEngine",
+        "PGLiteQueryTimeoutError",
         "__resetSnapshotMemoForTests",
         "__snapshotMemoStatsForTests",
+        "_resetPgliteQueryTimeoutCacheForTests",
         "buildPgliteInitErrorMessage",
         "buildWalRepairNotice",
         "classifyPgliteInitError",
         "computeSnapshotSchemaHash",
         "probePgliteScratchStore",
         "stringifyPgliteInitError",
-        "tryLoadSnapshot"
+        "tryLoadSnapshot",
+        "wrapPgliteQueryTimeout"
       ],
       "./pglite-lock": [
         "LEGACY_UNVERIFIED_WHY",

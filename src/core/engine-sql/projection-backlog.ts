@@ -33,7 +33,7 @@ export async function readProjectionBacklog(raw: EngineRawRead, scope: PageReadS
       COUNT(*) FILTER (WHERE k.cls='protected')::int AS protected,
       COUNT(*) FILTER (WHERE k.cls='archived')::int AS archived,
       EXTRACT(EPOCH FROM now()-MIN(j.updated_at) FILTER (WHERE k.cls IN ('text','sealable','reimport')))::float8 AS oldest,
-      now()::text AS as_of
+      (now() AT TIME ZONE 'utc')::text AS as_of
     FROM page_projection_jobs j JOIN sources s ON s.incarnation=j.source_incarnation
     JOIN pages p ON p.source_id=s.id AND p.slug=j.slug AND p.deleted_at IS NULL
     CROSS JOIN LATERAL (SELECT ${trustedSql(projectionClassSql('p', 's'))} AS cls) k

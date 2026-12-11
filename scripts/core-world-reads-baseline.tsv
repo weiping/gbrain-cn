@@ -26,7 +26,7 @@ src/core/agent-output.ts	process_env	1	W6: settings plane out of the core
 src/core/ai/anthropic-key.ts	load_config	1	W3: AI settings arrive on the engine
 src/core/ai/anthropic-key.ts	process_env	3	W3: AI settings arrive on the engine
 src/core/ai/build-gateway-config.ts	load_config	1	W3: AI settings arrive on the engine
-src/core/ai/build-gateway-config.ts	process_env	13	W3: AI settings arrive on the engine
+src/core/ai/build-gateway-config.ts	process_env	17	W3: AI settings arrive on the engine; provider-specific env credentials/base URLs remain an explicit bridge until the settings plane absorbs them
 src/core/ai/call-log.ts	fs_import	1	W7: filesystem boundary moves to the local app
 src/core/ai/call-log.ts	process_env	1	W3: AI settings arrive on the engine
 src/core/ai/chat-fallback-planes.ts	fs_import	1	W7: filesystem boundary moves to the local app
@@ -596,7 +596,7 @@ src/core/minions/rss-default.ts	fs_import	1	W7: filesystem boundary moves to the
 src/core/minions/run-child.ts	process_global	2	W7: process-wide effects move to src/cli
 src/core/minions/source-filesystem.ts	als_store	3	W2: engine scope (decision E) replaces ad hoc async context
 src/core/minions/source-filesystem.ts	fs_import	1	W7: filesystem boundary moves to the local app
-src/core/minions/spawn-helpers.ts	process_env	1	W6: settings plane out of the core
+src/core/minions/spawn-helpers.ts	process_env	2	W6: settings plane out of the core; child process launch inherits PATH and provider environment for CLI/runtime discovery
 src/core/minions/spawn-helpers.ts	spawn_import	1	W7: process-wide effects move to src/cli
 src/core/minions/submission-authority.ts	als_store	1	W2: engine scope (decision E) replaces ad hoc async context
 src/core/minions/submission-authority.ts	fs_import	1	W7: filesystem boundary moves to the local app
@@ -883,8 +883,8 @@ src/core/pg-type-cache.ts	process_env	1	W6: settings plane out of the core
 src/core/pg-type-cache.ts	process_global	1	W7: process-wide effects move to src/cli
 src/core/pglite-embedded-assets.ts	fs_import	1	W7: filesystem boundary moves to the local app
 src/core/pglite-engine.ts	fs_import	3	W7: filesystem boundary moves to the local app
-src/core/pglite-engine.ts	module_collection	1	W6: per-engine state, or mark as a constant table
-src/core/pglite-engine.ts	process_env	4	W6: settings plane out of the core
+src/core/pglite-engine.ts	module_collection	2	W6: per-engine state, or mark as a constant table; PGLite query timeout cache is module-scoped per process
+src/core/pglite-engine.ts	process_env	5	W6: settings plane out of the core; PGLite close and query watchdog overrides are host-process settings
 src/core/pglite-leftovers-check.ts	fs_import	1	W7: filesystem boundary moves to the local app
 src/core/pglite-legacy-lock.ts	fs_import	1	W7: filesystem boundary moves to the local app
 src/core/pglite-legacy-lock.ts	process_env	1	W6: settings plane out of the core
@@ -1330,3 +1330,6 @@ src/core/usage-ledger/paths.ts	process_env	1	GST-5756 standalone local usage.sql
 src/core/usage-ledger/queries.ts	fs_import	1	GST-5756 standalone local usage.sqlite sidecar outside BrainEngine: reads on-disk spool-state.json drop counters for status; stays
 src/core/usage-ledger/spool.ts	fs_import	1	GST-5756 standalone local usage.sqlite sidecar outside BrainEngine: manages bounded 0700/0600 JSONL harness spool files; stays
 src/core/rust-engine/relationship-refresh.ts	module_collection	2	Approved per-StoreBrain WeakMap retains fail-soft pack semantics without cross-brain process state or extending store lifetime.
+src/core/cjk-optional.ts	process_env	2	Optional nodejieba tokenizer remains explicitly opt-in via GBRAIN_USE_NODEJIEBA; native bigram is the default.
+src/core/cycle/grade-takes.ts	process_env	1	Standalone grade-takes CLI model override; migrate to run settings when the command accepts a resolved model slot.
+src/core/extract-takes-from-pages.ts	process_env	2	Standalone extraction model and timeout overrides; migrate to resolved run settings with the extraction configuration pass.

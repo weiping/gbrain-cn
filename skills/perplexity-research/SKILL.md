@@ -5,14 +5,10 @@ description: Brain-augmented web research. Asks Perplexity about a topic, with a
 triggers:
   - "perplexity research"
   - "perplexity-research"
-  - "brain doesn't already cover"
-  - "yc w26"
-  - "focus on the delta"
-  - "what changed about this funding"
-  - "what's new about this"
+  - "what's new about"
   - "current state of"
   - "web research"
-  - "web research pass"
+  - "what changed about"
   - "surface new developments"
 mutating: true
 writes_pages: true
@@ -139,6 +135,7 @@ Read [hardening.md](hardening.md) for the full `#11257` eval-loop hardened opera
 - **Bind discovery, reads, and saves to one connection:** check transport once via `<root>/bin/gbrain whoami --json` (or MCP `whoami`) and run baseline reads and optional saves on that **same** MCP connection or verified absolute `<root>/bin/gbrain` launcher — never mix MCP `whoami` with ambient `gbrain` on `PATH`. When `transport` is `"oauth"` or `"legacy"` (a `gbrain connect` thin client), never probe local Postgres/PGLite or `~/.gbrain`.
 - **Baseline grants vs hosted `perplexityResearch` catalog:** check ONLY baseline reads (`search`, `query`, `get_page`, `list_pages`) and optional saves (`put_page`, `get_write_request`) against the baseline brain's `whoami` / `gbrain://capabilities` grant (saves require effective write permission `"write"` or `"admin"` in `scopes`, `write_source !== null`, and honoring `direct_write.prefixes`; when `whoami` omits `available_operations`/`direct_write` on `legacy` or older hosts, check `gbrain://capabilities` / MCP `capabilities` or `scopes`). Discover Transport B (`perplexityResearch`) separately on the **hosted `gbrain.io` MCP connection's advertised tool list** (self-hosted core registries do not list `perplexityResearch`); otherwise use Transport A (Direct `/v1/agent` with `PERPLEXITY_API_KEY` on stdin after consent), or return the GBrain baseline alone if neither is available.
 - **Host-only config:** `gbrain config set` (e.g. toggling `facts.extraction_enabled`) is **host-only** (`requires_local_engine`, `fix.actor: "host_admin"`); disclose that host extraction policy applies to saved pages and direct host config changes to the brain host operator. See [hardening.md](hardening.md).
+
 ## Contract
 
 - **Inputs:** a topic or question requesting live external web developments

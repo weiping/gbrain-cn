@@ -127,13 +127,9 @@ codex mcp get gbrain >/dev/null 2>&1 || codex mcp add gbrain --url https://gbrai
 gbrain setup claude-code --instructions-only
 ```
 
-Cursor and other HTTP MCP clients connect to `https://gbrain.io/mcp` ([client config snippets](docs/mcp/README.md)).
+Cursor and other HTTP MCP clients connect to `https://gbrain.io/mcp` ([client config snippets](docs/mcp/README.md)). This gbrain-cn fork adds Zhipu AI provider support and Chinese-friendly CJK search and wikilink resolution; see the [Zhipu setup guide](docs/guides/zhipu-ai-setup.md), [CJK search guide](docs/cjk-enhancement.md), and [Chinese README](README.zh-CN.md).
 
 **Verify in a live agent session (both paths):** Confirm your `gbrain` MCP entry points at the brain you want, then say *"Remember that the Q3 launch moved to October 12."* Open a **new** session and ask *"When is the Q3 launch?"* It should return the fact with its source.
-
-## gbrain-cn: Zhipu AI & CJK support
-
-This fork adds Zhipu AI provider support and Chinese-friendly CJK search and wikilink resolution. See the [Zhipu setup guide](docs/guides/zhipu-ai-setup.md), [CJK search guide](docs/cjk-enhancement.md), and [Chinese README](README.zh-CN.md).
 
 ### Release status
 

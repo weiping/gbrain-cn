@@ -140,6 +140,3 @@ GBrain distinguishes trusted local CLI callers (`OperationContext.remote = false
 **Privacy:** never commit real people, companies, funds, or private agent names; use generic placeholders (`alice-example`, `acme-example`, `fund-a`; see [CLAUDE.md](CLAUDE.md)).
 **Forks:** `LLMS_REPO_BASE=https://raw.githubusercontent.com/<org>/<fork>/main bun run build:llms`.
 
-后续工作流（gbrain-cn）：
-- 同步上游：`git fetch origin && git merge origin/master`（在 `gbrain-cn` 分支）。
-- 推送修改：`git push fork gbrain-cn`。
